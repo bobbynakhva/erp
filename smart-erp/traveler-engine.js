@@ -31,8 +31,30 @@ async function getTravelers(pool, { factoryId, yearLabel, status, q, limit = 50,
   let sql = `
     SELECT t.*,
            (SELECT COUNT(*) FROM prodn_traveler_stage s WHERE s.traveler_id = t.traveler_id) AS total_stages,
-           (SELECT COUNT(*) FROM prodn_traveler_stage s WHERE s.traveler_id = t.traveler_id AND s.stage_status = 'PASSED') AS completed_stages
+           (SELECT COUNT(*) FROM prodn_traveler_stage s WHERE s.traveler_id = t.traveler_id AND s.stage_status = 'PASSED') AS completed_stages,
+           COALESCE(t.drawing_file_id, rdrg.drawing_file_id) AS effective_drawing_file_id,
+           CASE
+             WHEN t.drawing_file_id IS NOT NULL THEN 'TRAVELER'
+             WHEN rdrg.drawing_file_id IS NOT NULL THEN 'RECIPE'
+             ELSE NULL
+           END AS drawing_source,
+           rdrg.recipe_code AS drawing_recipe_code,
+           d.file_name AS drawing_file_name,
+           d.mime_type AS drawing_mime_type,
+           d.file_size AS drawing_file_size
     FROM prodn_traveler t
+    LEFT JOIN LATERAL (
+      SELECT r.drawing_file_id, r.recipe_code
+      FROM machine_setup_recipes r
+      WHERE r.factory_id = t.factory_id
+        AND LOWER(TRIM(r.item_code)) = LOWER(TRIM(t.part_code))
+        AND r.drawing_file_id IS NOT NULL
+      ORDER BY r.updated_at DESC NULLS LAST, r.recipe_id DESC
+      LIMIT 1
+    ) rdrg ON true
+    LEFT JOIN engineering_drawings d
+      ON d.factory_id = t.factory_id
+     AND d.drawing_id = COALESCE(t.drawing_file_id, rdrg.drawing_file_id)
     WHERE t.factory_id = $1 AND t.year_label = $2
   `;
 
@@ -66,16 +88,43 @@ async function getTravelers(pool, { factoryId, yearLabel, status, q, limit = 50,
  * Fetch a single traveler with all operation stages
  */
 async function getTravelerById(pool, { factoryId, yearLabel, travelerId, travelerNo }) {
+  const selectJoin = `
+    SELECT t.*,
+           COALESCE(t.drawing_file_id, rdrg.drawing_file_id) AS effective_drawing_file_id,
+           CASE
+             WHEN t.drawing_file_id IS NOT NULL THEN 'TRAVELER'
+             WHEN rdrg.drawing_file_id IS NOT NULL THEN 'RECIPE'
+             ELSE NULL
+           END AS drawing_source,
+           rdrg.recipe_code AS drawing_recipe_code,
+           d.file_name AS drawing_file_name,
+           d.mime_type AS drawing_mime_type,
+           d.file_size AS drawing_file_size
+    FROM prodn_traveler t
+    LEFT JOIN LATERAL (
+      SELECT r.drawing_file_id, r.recipe_code
+      FROM machine_setup_recipes r
+      WHERE r.factory_id = t.factory_id
+        AND LOWER(TRIM(r.item_code)) = LOWER(TRIM(t.part_code))
+        AND r.drawing_file_id IS NOT NULL
+      ORDER BY r.updated_at DESC NULLS LAST, r.recipe_id DESC
+      LIMIT 1
+    ) rdrg ON true
+    LEFT JOIN engineering_drawings d
+      ON d.factory_id = t.factory_id
+     AND d.drawing_id = COALESCE(t.drawing_file_id, rdrg.drawing_file_id)
+  `;
+
   let headerRes;
   if (travelerId) {
     headerRes = await pool.query(
-      `SELECT t.* FROM prodn_traveler t
+      `${selectJoin}
        WHERE t.factory_id = $1 AND t.year_label = $2 AND t.traveler_id = $3`,
       [factoryId, yearLabel, Number(travelerId)]
     );
   } else if (travelerNo) {
     headerRes = await pool.query(
-      `SELECT t.* FROM prodn_traveler t
+      `${selectJoin}
        WHERE t.factory_id = $1 AND t.year_label = $2 AND LOWER(t.traveler_no) = LOWER($3)`,
       [factoryId, yearLabel, String(travelerNo).trim()]
     );
@@ -131,6 +180,7 @@ async function createTraveler(pool, {
   partCode = null,
   partName = null,
   drawingRev = 'REV-01',
+  drawingFileId = null,
   plannedQty = 0,
   createdBy = 'Production Planning',
   customStages = null
@@ -197,12 +247,34 @@ async function createTraveler(pool, {
       }
     }
 
-    if (!resolvedPartCode) resolvedPartCode = 'B1-VALVE-BODY';
-    if (!resolvedPartName) resolvedPartName = 'Precision Brass Valve Body';
-    if (!resolvedQty || resolvedQty <= 0) resolvedQty = 500;
-    if (!resolvedDcNo) resolvedDcNo = 'WO-2026-092';
-    if (!resolvedHeatNo) resolvedHeatNo = 'HT-BRASS-704';
+    if (resolvedPartCode && !resolvedPartName) {
+      const itmQ = await client.query(
+        'SELECT item_name, drg_no FROM item WHERE factory_id = $1 AND LOWER(TRIM(item_code)) = LOWER(TRIM($2)) LIMIT 1',
+        [factoryId, String(resolvedPartCode)]
+      );
+      if (itmQ.rowCount > 0) {
+        resolvedPartName = itmQ.rows[0].item_name || resolvedPartCode;
+        if ((!drawingRev || drawingRev === 'REV-01') && itmQ.rows[0].drg_no) {
+          drawingRev = itmQ.rows[0].drg_no;
+        }
+      }
+    }
+
+    if (!resolvedPartCode) resolvedPartCode = 'COMP-01';
+    if (!resolvedPartName) resolvedPartName = resolvedPartCode;
+    if (!resolvedQty || resolvedQty <= 0) resolvedQty = 1;
+    if (!resolvedDcNo) resolvedDcNo = `WO-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 900)}`;
+    if (!resolvedHeatNo) resolvedHeatNo = 'HT-STD-001';
     if (!resolvedBatchNo) resolvedBatchNo = `BT-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 900)}`;
+
+    let validDrawingId = null;
+    if (drawingFileId) {
+      const drgChk = await client.query(
+        'SELECT drawing_id FROM engineering_drawings WHERE factory_id = $1 AND drawing_id = $2 LIMIT 1',
+        [factoryId, Number(drawingFileId)]
+      );
+      if (drgChk.rowCount > 0) validDrawingId = Number(drawingFileId);
+    }
 
     // Check if traveler already exists for this dc_id
     if (dcId) {
@@ -224,16 +296,16 @@ async function createTraveler(pool, {
     const insertHead = await client.query(
       `INSERT INTO prodn_traveler (
          factory_id, year_label, traveler_no, dc_id, dc_no, heat_no, batch_no,
-         item_id_out, item_id_in, part_code, part_name, drawing_rev,
+         item_id_out, item_id_in, part_code, part_name, drawing_rev, drawing_file_id,
          planned_qty, completed_qty, rejected_qty, current_stage_idx,
          current_stage_name, status, created_by
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,0,0,1,$14,'IN_PROGRESS',$15)
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,0,0,1,$15,'IN_PROGRESS',$16)
        RETURNING *`,
       [
         factoryId, yearLabel, travelerNo, dcId ? Number(dcId) : null,
         resolvedDcNo, resolvedHeatNo, resolvedBatchNo,
         resolvedItemIdOut, resolvedItemIdIn, resolvedPartCode, resolvedPartName,
-        drawingRev || 'REV-01', resolvedQty,
+        drawingRev || 'REV-01', validDrawingId, resolvedQty,
         'Stage 1: Raw Material Cut-Off & Verification', createdBy || 'Production Planning'
       ]
     );
@@ -461,10 +533,35 @@ async function updateStageProgress(pool, {
 /**
  * Generate Printable Industrial A4/A5 Route Card Traveler HTML
  */
-async function renderTravelerPrintHtml({ traveler, companyInfo = {}, origin = '' }) {
+async function renderTravelerPrintHtml({ traveler, companyInfo = {}, origin = '', drawing = null }) {
   const compName = companyInfo.print_head || 'BHARANI BRASS INDUSTRIES';
   const compAddr = companyInfo.print_short_addr || 'Factory & Works, Jamnagar, Gujarat';
   const gst = companyInfo.gstin || '24AABCB1234F1Z5';
+
+  let drawingPrintHtml = '';
+  if (drawing && drawing.file_data && String(drawing.mime_type || '').startsWith('image/')) {
+    const imgSrc = `data:${drawing.mime_type};base64,${Buffer.from(drawing.file_data).toString('base64')}`;
+    const srcNote = traveler.drawing_source === 'RECIPE' && traveler.drawing_recipe_code
+      ? ` (Linked from Recipe ${traveler.drawing_recipe_code})`
+      : '';
+    drawingPrintHtml = `
+      <div style="border: 1px solid #c2dbd7; border-radius: 4px; padding: 8px; margin-bottom: 12px; background: #fff; text-align: center;">
+        <div style="font-size: 10px; font-weight: 700; color: #134e48; text-transform: uppercase; margin-bottom: 6px; text-align: left;">
+          Engineering Drawing Reference: ${escapeHtml(drawing.file_name || '')}${escapeHtml(srcNote)}
+        </div>
+        <img src="${imgSrc}" alt="Part Drawing" style="max-width: 100%; max-height: 240px; object-fit: contain; display: block; margin: 0 auto;">
+      </div>
+    `;
+  } else if (traveler.drawing_file_name) {
+    const srcNote = traveler.drawing_source === 'RECIPE' && traveler.drawing_recipe_code
+      ? ` — Linked from Recipe ${traveler.drawing_recipe_code}`
+      : '';
+    drawingPrintHtml = `
+      <div style="border: 1px solid #c2dbd7; border-radius: 4px; padding: 6px 10px; margin-bottom: 10px; background: #fafcfb; font-size: 10.5px;">
+        <strong>Attached Engineering Drawing:</strong> ${escapeHtml(traveler.drawing_file_name)} (${escapeHtml(traveler.drawing_mime_type || 'PDF')})${escapeHtml(srcNote)}
+      </div>
+    `;
+  }
 
   // Generate 1D Code 128 SVG
   const code128 = generateCode128Svg(traveler.traveler_no, { height: 38, moduleWidth: 1.5, fontSize: 10 });
@@ -642,6 +739,8 @@ async function renderTravelerPrintHtml({ traveler, companyInfo = {}, origin = ''
         <td><b style="color: #b06000;">${escapeHtml(traveler.current_stage_name || '-')}</b></td>
       </tr>
     </table>
+
+    ${drawingPrintHtml}
 
     <!-- Stage-by-Stage Operational Routing Table -->
     <table class="table-stages">

@@ -286,6 +286,20 @@
       `;
     }
 
+    const drawingSlotHtml = window.TambaDrawings
+      ? `<div id="traveler-drawing-slot" style="margin-top: 12px;">${window.TambaDrawings.renderDrawingWidgetHtml({
+          prefix: 'traveler',
+          drawingId: traveler.effective_drawing_file_id,
+          fileName: traveler.drawing_file_name,
+          mimeType: traveler.drawing_mime_type,
+          fileSize: traveler.drawing_file_size,
+          sourceBadge: traveler.drawing_source === 'RECIPE'
+            ? `Linked from Recipe ${traveler.drawing_recipe_code || ''}`.trim()
+            : (traveler.drawing_source === 'TRAVELER' ? 'Route Card Attachment' : ''),
+          allowRemove: traveler.drawing_source === 'TRAVELER'
+        })}</div>`
+      : '';
+
     detailContainer.innerHTML = `
       <!-- Header Banner -->
       <div style="background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 16px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(0,0,0,0.04);">
@@ -343,6 +357,7 @@
             <b>${fmtDate(traveler.created_at)}</b>
           </div>
         </div>
+        ${drawingSlotHtml}
       </div>
 
       <!-- Active Stage Logging Box -->
@@ -369,6 +384,24 @@
     const btnRef = document.getElementById("btn-refresh-traveler");
     if (btnRef) {
       btnRef.addEventListener("click", () => selectTraveler(traveler.traveler_id));
+    }
+
+    if (window.TambaDrawings) {
+      window.TambaDrawings.wireDrawingWidget({
+        prefix: 'traveler',
+        drawingId: traveler.effective_drawing_file_id,
+        fileName: traveler.drawing_file_name,
+        mimeType: traveler.drawing_mime_type,
+        travelerId: traveler.traveler_id,
+        onUploaded: async () => {
+          await loadTravelers();
+          await selectTraveler(traveler.traveler_id);
+        },
+        onRemoved: async () => {
+          await loadTravelers();
+          await selectTraveler(traveler.traveler_id);
+        }
+      });
     }
 
     // Wire Advance Stage Action
@@ -576,39 +609,146 @@
     }
   }
 
-  // New Traveler Creation Button
-  if (btnNewTraveler) {
-    btnNewTraveler.addEventListener("click", async () => {
-      const partCode = prompt("Enter Component Part Code (e.g. B1-VALVE-BODY):", "B1-VALVE-BODY");
-      if (!partCode) return;
-      const plannedQty = prompt("Enter Planned Lot Quantity:", "500");
-      if (!plannedQty) return;
-      const heatNo = prompt("Enter Inward Raw Melt / Heat No:", "HT-BRASS-704");
+  // New Traveler Creation Modal (with Item Master dropdown & optional Drawing Upload)
+  async function openNewTravelerModal() {
+    const existing = document.getElementById("new-traveler-modal");
+    if (existing) existing.remove();
+
+    let items = [];
+    try {
+      const res = await fetch("/api/recipe/items");
+      const json = await res.json();
+      if (json.ok && Array.isArray(json.items)) items = json.items;
+    } catch { /* ignore */ }
+
+    const itemOpts = items.map((it) => `
+      <option value="${esc(it.item_code)}|${esc(it.item_name)}|${esc(it.drg_no || '')}">
+        ${esc(it.item_code)} - ${esc(it.item_name)}
+      </option>
+    `).join("");
+
+    const modal = document.createElement("div");
+    modal.id = "new-traveler-modal";
+    modal.style.cssText = "position:fixed;inset:0;background:rgba(15,23,42,0.65);z-index:2500;display:flex;align-items:center;justify-content:center;padding:16px;";
+    modal.innerHTML = `
+      <div style="background:#fff;width:min(520px,96vw);border-radius:8px;overflow:hidden;box-shadow:0 14px 36px rgba(0,0,0,0.35);border:1.5px solid #1c625a;">
+        <div style="background:#1c625a;color:#fff;padding:10px 14px;display:flex;justify-content:space-between;align-items:center;">
+          <strong style="font-size:13px;">Create New Route Card / Traveler</strong>
+          <button type="button" id="nt-close" style="background:transparent;border:none;color:#fff;font-size:16px;font-weight:bold;cursor:pointer;">X</button>
+        </div>
+        <form id="nt-form" style="padding:14px;display:grid;grid-template-columns:1fr 1fr;gap:10px;font-size:12px;">
+          <div style="grid-column:span 2;">
+            <label style="display:block;font-weight:bold;margin-bottom:3px;color:#334155;">Quick Select Item Master</label>
+            <select id="nt-item-sel" style="width:100%;padding:6px 8px;border:1px solid #cbd5e1;border-radius:4px;">
+              <option value="">-- Choose Component from Item Master --</option>
+              ${itemOpts}
+            </select>
+          </div>
+          <div>
+            <label style="display:block;font-weight:bold;margin-bottom:3px;color:#334155;">Part Code *</label>
+            <input type="text" id="nt-part-code" required placeholder="Select or type code..." style="width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid #cbd5e1;border-radius:4px;font-family:monospace;">
+          </div>
+          <div>
+            <label style="display:block;font-weight:bold;margin-bottom:3px;color:#334155;">Component Name *</label>
+            <input type="text" id="nt-part-name" required placeholder="Component name" style="width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid #cbd5e1;border-radius:4px;">
+          </div>
+          <div>
+            <label style="display:block;font-weight:bold;margin-bottom:3px;color:#334155;">Drawing Revision #</label>
+            <input type="text" id="nt-drg-rev" placeholder="e.g. REV-01" style="width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid #cbd5e1;border-radius:4px;">
+          </div>
+          <div>
+            <label style="display:block;font-weight:bold;margin-bottom:3px;color:#334155;">Planned Lot Qty *</label>
+            <input type="number" id="nt-qty" required min="1" placeholder="e.g. 500" style="width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid #cbd5e1;border-radius:4px;">
+          </div>
+          <div>
+            <label style="display:block;font-weight:bold;margin-bottom:3px;color:#334155;">Work Order #</label>
+            <input type="text" id="nt-wo-no" placeholder="Auto if blank" style="width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid #cbd5e1;border-radius:4px;">
+          </div>
+          <div>
+            <label style="display:block;font-weight:bold;margin-bottom:3px;color:#334155;">Heat / Melt #</label>
+            <input type="text" id="nt-heat-no" placeholder="e.g. HT-BRASS-704" style="width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid #cbd5e1;border-radius:4px;font-family:monospace;">
+          </div>
+          <div style="grid-column:span 2;">
+            <label style="display:block;font-weight:bold;margin-bottom:3px;color:#334155;">Attach Drawing (Optional — PDF, PNG, JPG, WEBP)</label>
+            <input type="file" id="nt-drg-file" accept=".pdf,.png,.jpg,.jpeg,.webp" style="width:100%;font-size:11.5px;">
+            <div style="font-size:10.5px;color:#64748b;margin-top:2px;">Leave empty to automatically use the drawing from the matching Recipe Card if available.</div>
+          </div>
+          <div style="grid-column:span 2;display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+            <button type="button" id="nt-cancel" style="padding:6px 12px;background:#f1f5f9;border:1px solid #cbd5e1;border-radius:4px;cursor:pointer;font-weight:bold;">Cancel</button>
+            <button type="submit" id="nt-submit" style="padding:6px 16px;background:#1c625a;color:#fff;border:none;border-radius:4px;cursor:pointer;font-weight:bold;">Create Route Card</button>
+          </div>
+        </form>
+      </div>
+    `;
+    document.body.appendChild(modal);
+
+    const close = () => modal.remove();
+    modal.querySelector("#nt-close")?.addEventListener("click", close);
+    modal.querySelector("#nt-cancel")?.addEventListener("click", close);
+    modal.addEventListener("click", (e) => { if (e.target === modal) close(); });
+
+    const sel = modal.querySelector("#nt-item-sel");
+    if (sel) {
+      sel.addEventListener("change", () => {
+        if (!sel.value) return;
+        const [code, name, drg] = sel.value.split("|");
+        modal.querySelector("#nt-part-code").value = code || "";
+        modal.querySelector("#nt-part-name").value = name || "";
+        if (drg) modal.querySelector("#nt-drg-rev").value = drg;
+      });
+    }
+
+    const form = modal.querySelector("#nt-form");
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const submitBtn = modal.querySelector("#nt-submit");
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Creating...";
 
       try {
+        let drawingFileId = null;
+        const fileInp = modal.querySelector("#nt-drg-file");
+        const drgFile = fileInp?.files?.[0];
+        if (drgFile && window.TambaDrawings) {
+          const uploaded = await window.TambaDrawings.uploadDrawingFile(drgFile);
+          drawingFileId = uploaded.drawing_id;
+        }
+
         const res = await fetch("/api/traveler/create", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            partCode,
-            plannedQty: Number(plannedQty) || 500,
-            heatNo: heatNo || "HT-BRASS-704",
-            dcNo: `WO-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 900)}`
+            partCode: modal.querySelector("#nt-part-code").value.trim(),
+            partName: modal.querySelector("#nt-part-name").value.trim(),
+            drawingRev: modal.querySelector("#nt-drg-rev").value.trim() || "REV-01",
+            plannedQty: Number(modal.querySelector("#nt-qty").value) || 1,
+            dcNo: modal.querySelector("#nt-wo-no").value.trim() || undefined,
+            heatNo: modal.querySelector("#nt-heat-no").value.trim() || undefined,
+            drawingFileId
           })
         });
         const json = await res.json();
         if (!json.ok) {
           alert(json.message || "Could not create traveler.");
+          submitBtn.disabled = false;
+          submitBtn.textContent = "Create Route Card";
           return;
         }
+        close();
         await loadTravelers();
         if (json.data && json.data.traveler_id) {
           selectTraveler(json.data.traveler_id);
         }
       } catch (err) {
         alert("Error creating traveler: " + err.message);
+        submitBtn.disabled = false;
+        submitBtn.textContent = "Create Route Card";
       }
     });
+  }
+
+  if (btnNewTraveler) {
+    btnNewTraveler.addEventListener("click", openNewTravelerModal);
   }
 
   // Close Handlers

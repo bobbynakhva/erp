@@ -68,6 +68,11 @@ const {
   TOOLING_PRESETS,
   generateSetupSheetHtml
 } = require("./setup-recipe-engine");
+const {
+  saveDrawing,
+  getDrawingById,
+  deleteDrawingIfUnreferenced
+} = require("./drawing-engine");
 const { calculateStockValuation } = require("./valuation-engine");
 const {
   generateInvoicePdf,
@@ -7008,6 +7013,7 @@ async function handleTravelerCreate(req, res) {
       partCode: body.partCode,
       partName: body.partName,
       drawingRev: body.drawingRev,
+      drawingFileId: body.drawingFileId,
       plannedQty: body.plannedQty,
       createdBy: session.username,
       customStages: body.customStages
@@ -7451,23 +7457,230 @@ async function handleRecipeItems(req, res) {
   if (!session) return sendJson(res, 401, { error: "Sign in first." });
 
   try {
-    const sql = `
-      SELECT item_id, item_code, item_name, drg_no, measure_unit, cycle_time
-      FROM item
-      WHERE factory_id = $1 AND (hide IS NULL OR hide = false)
-      ORDER BY item_code ASC
-      LIMIT 200;
-    `;
-    const resItems = await pool.query(sql, [session.factory_id]);
-    const machSql = `
-      SELECT mach_id, mach_name, mach_model
-      FROM machine
-      WHERE factory_id = $1
-      ORDER BY mach_name ASC;
-    `;
-    const resMach = await pool.query(machSql, [session.factory_id]);
-    return sendJson(res, 200, { ok: true, items: resItems.rows, machines: resMach.rows });
+    const resItems = await pool.query(
+      `SELECT DISTINCT ON (item_code) item_id, item_code, item_name, drg_no, measure_unit, cycle_time
+       FROM item
+       WHERE factory_id = $1 AND year_label = $2 AND (hide IS NULL OR hide = false)
+       ORDER BY item_code ASC, item_id DESC
+       LIMIT 1000`,
+      [session.factory_id, session.year_label]
+    );
+
+    const resMach = await pool.query(
+      `SELECT DISTINCT ON (mach_name) mach_id, mach_name, mach_model
+       FROM machine
+       WHERE factory_id = $1 AND year_label = $2 AND COALESCE(TRIM(mach_name), '') <> ''
+       ORDER BY mach_name ASC, mach_id DESC`,
+      [session.factory_id, session.year_label]
+    );
+
+    let staffRows = [];
+    try {
+      const resStaff = await pool.query(
+        `SELECT DISTINCT ON (staff_name) staff_id, staff_name, desig
+         FROM staff
+         WHERE factory_id = $1 AND year_label = $2 AND COALESCE(TRIM(staff_name), '') <> ''
+         ORDER BY staff_name ASC, staff_id DESC`,
+        [session.factory_id, session.year_label]
+      );
+      staffRows = resStaff.rows;
+    } catch { /* optional table/columns */ }
+
+    let gaugeRows = [];
+    try {
+      const resGauges = await pool.query(
+        `SELECT gauge_code, thread_spec, gauge_type
+         FROM thread_gauges
+         WHERE factory_id = $1
+         ORDER BY gauge_code ASC
+         LIMIT 200`,
+        [session.factory_id]
+      );
+      gaugeRows = resGauges.rows;
+    } catch { /* thread_gauges optional */ }
+
+    let history = {
+      controllers: [],
+      collets: [],
+      barSizes: [],
+      setters: [],
+      cams: [],
+      gears: [],
+      operations: [],
+      holders: [],
+      inserts: [],
+      grades: []
+    };
+    try {
+      const histQ = await pool.query(
+        `SELECT controller_type, collet_spec, raw_bar_size, approved_by_setter,
+                traub_cam_profile, traub_gear_ratio, tooling_layout
+         FROM machine_setup_recipes
+         WHERE factory_id = $1
+         ORDER BY recipe_id DESC
+         LIMIT 200`,
+        [session.factory_id]
+      );
+      const uniq = (arr) => Array.from(new Set(arr.map((v) => String(v || "").trim()).filter(Boolean)));
+      history.controllers = uniq(histQ.rows.map((r) => r.controller_type));
+      history.collets = uniq(histQ.rows.map((r) => r.collet_spec));
+      history.barSizes = uniq(histQ.rows.map((r) => r.raw_bar_size));
+      history.setters = uniq(histQ.rows.map((r) => r.approved_by_setter));
+      history.cams = uniq(histQ.rows.map((r) => r.traub_cam_profile));
+      history.gears = uniq(histQ.rows.map((r) => r.traub_gear_ratio));
+      const ops = [];
+      const holders = [];
+      const inserts = [];
+      const grades = [];
+      for (const r of histQ.rows) {
+        const list = Array.isArray(r.tooling_layout) ? r.tooling_layout : [];
+        for (const st of list) {
+          if (st?.operation) ops.push(st.operation);
+          if (st?.holder) holders.push(st.holder);
+          if (st?.insert_spec) inserts.push(st.insert_spec);
+          if (st?.grade) grades.push(st.grade);
+        }
+      }
+      history.operations = uniq(ops);
+      history.holders = uniq(holders);
+      history.inserts = uniq(inserts);
+      history.grades = uniq(grades);
+    } catch { /* ignore history query errors */ }
+
+    return sendJson(res, 200, {
+      ok: true,
+      items: resItems.rows,
+      machines: resMach.rows,
+      staff: staffRows,
+      gauges: gaugeRows,
+      history
+    });
   } catch (err) {
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
+}
+
+async function handleDrawingUpload(req, res) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const body = await readLargeBody(req);
+    const fileName = String(body.fileName || body.name || "").trim();
+    const rawBase64 = String(body.data || "").replace(/^data:[^;]+;base64,/i, "");
+    const buffer = Buffer.from(rawBase64, "base64");
+    if (!fileName || !buffer.length) {
+      return sendJson(res, 400, { ok: false, message: "Please select a valid drawing file (PDF, PNG, JPG, or WEBP)." });
+    }
+
+    const drawing = await saveDrawing(pool, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      fileName,
+      buffer,
+      uploadedBy: session.username || ""
+    });
+
+    const recipeId = Number(body.recipeId || 0);
+    const travelerId = Number(body.travelerId || 0);
+
+    if (recipeId > 0) {
+      const prev = await pool.query(
+        "SELECT drawing_file_id FROM machine_setup_recipes WHERE factory_id = $1 AND recipe_id = $2 LIMIT 1",
+        [session.factory_id, recipeId]
+      );
+      if (prev.rowCount > 0) {
+        await pool.query(
+          "UPDATE machine_setup_recipes SET drawing_file_id = $1, updated_at = CURRENT_TIMESTAMP WHERE factory_id = $2 AND recipe_id = $3",
+          [drawing.drawing_id, session.factory_id, recipeId]
+        );
+        if (prev.rows[0].drawing_file_id) {
+          await deleteDrawingIfUnreferenced(pool, { factoryId: session.factory_id, drawingId: prev.rows[0].drawing_file_id });
+        }
+      }
+    }
+
+    if (travelerId > 0) {
+      const prev = await pool.query(
+        "SELECT drawing_file_id FROM prodn_traveler WHERE factory_id = $1 AND year_label = $2 AND traveler_id = $3 LIMIT 1",
+        [session.factory_id, session.year_label, travelerId]
+      );
+      if (prev.rowCount > 0) {
+        await pool.query(
+          "UPDATE prodn_traveler SET drawing_file_id = $1, updated_at = NOW() WHERE factory_id = $2 AND year_label = $3 AND traveler_id = $4",
+          [drawing.drawing_id, session.factory_id, session.year_label, travelerId]
+        );
+        if (prev.rows[0].drawing_file_id) {
+          await deleteDrawingIfUnreferenced(pool, { factoryId: session.factory_id, drawingId: prev.rows[0].drawing_file_id });
+        }
+      }
+    }
+
+    return sendJson(res, 200, { ok: true, drawing });
+  } catch (err) {
+    console.error("Drawing upload error:", err);
+    return sendJson(res, 400, { ok: false, message: err.message || "Failed to upload drawing." });
+  }
+}
+
+async function handleDrawingFile(req, res, url) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  const drawingId = Number(url.searchParams.get("id") || 0);
+  const row = await getDrawingById(pool, { factoryId: session.factory_id, drawingId });
+  if (!row) return sendJson(res, 404, { error: "Drawing not found." });
+
+  const safeName = String(row.file_name || "drawing").replace(/["\\\r\n]/g, "");
+  res.writeHead(200, {
+    "Content-Type": row.mime_type || "application/octet-stream",
+    "Content-Disposition": `inline; filename="${safeName}"`,
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store"
+  });
+  res.end(row.file_data);
+}
+
+async function handleDrawingDetach(req, res) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const body = await readBody(req);
+    const recipeId = Number(body.recipeId || 0);
+    const travelerId = Number(body.travelerId || 0);
+    let oldDrawingId = Number(body.drawingId || 0) || null;
+
+    if (recipeId > 0) {
+      const prev = await pool.query(
+        "SELECT drawing_file_id FROM machine_setup_recipes WHERE factory_id = $1 AND recipe_id = $2 LIMIT 1",
+        [session.factory_id, recipeId]
+      );
+      oldDrawingId = prev.rows[0]?.drawing_file_id || oldDrawingId;
+      await pool.query(
+        "UPDATE machine_setup_recipes SET drawing_file_id = NULL, updated_at = CURRENT_TIMESTAMP WHERE factory_id = $1 AND recipe_id = $2",
+        [session.factory_id, recipeId]
+      );
+    }
+
+    if (travelerId > 0) {
+      const prev = await pool.query(
+        "SELECT drawing_file_id FROM prodn_traveler WHERE factory_id = $1 AND year_label = $2 AND traveler_id = $3 LIMIT 1",
+        [session.factory_id, session.year_label, travelerId]
+      );
+      oldDrawingId = prev.rows[0]?.drawing_file_id || oldDrawingId;
+      await pool.query(
+        "UPDATE prodn_traveler SET drawing_file_id = NULL, updated_at = NOW() WHERE factory_id = $1 AND year_label = $2 AND traveler_id = $3",
+        [session.factory_id, session.year_label, travelerId]
+      );
+    }
+
+    if (oldDrawingId) {
+      await deleteDrawingIfUnreferenced(pool, { factoryId: session.factory_id, drawingId: oldDrawingId });
+    }
+    return sendJson(res, 200, { ok: true });
+  } catch (err) {
+    console.error("Drawing detach error:", err);
     return sendJson(res, 500, { ok: false, message: err.message });
   }
 }
@@ -28918,10 +29131,14 @@ async function handlePrintRoute(req, res, url) {
       [session.factory_id, session.year_label]
     );
     const origin = req.headers.host ? `${req.headers["x-forwarded-proto"] || "https"}://${req.headers.host}` : "https://sandbox.tambahq.in";
+    const travelerDrawing = traveler.effective_drawing_file_id
+      ? await getDrawingById(pool, { factoryId: session.factory_id, drawingId: traveler.effective_drawing_file_id })
+      : null;
     const printHtml = await renderTravelerPrintHtml({
       traveler,
       companyInfo: misc.rows[0] || {},
-      origin
+      origin,
+      drawing: travelerDrawing
     });
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     res.end(printHtml);
@@ -29061,7 +29278,10 @@ async function handlePrintRoute(req, res, url) {
       comp_name: (misc.rows[0] && misc.rows[0].print_head) || "BHARANI BRASS INDUSTRIES",
       address: (misc.rows[0] && misc.rows[0].print_short_addr) || ""
     };
-    const printHtml = await generateSetupSheetHtml(recipe, company);
+    const recipeDrawing = recipe.drawing_file_id
+      ? await getDrawingById(pool, { factoryId: session.factory_id, drawingId: recipe.drawing_file_id })
+      : null;
+    const printHtml = await generateSetupSheetHtml(recipe, company, recipeDrawing);
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     res.end(printHtml);
     return;
@@ -32736,6 +32956,9 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && url.pathname === "/api/recipe/items") return await handleRecipeItems(req, res);
     if (req.method === "POST" && url.pathname === "/api/recipe/save") return await handleRecipeSave(req, res);
     if (req.method === "POST" && url.pathname === "/api/recipe/delete") return await handleRecipeDelete(req, res);
+    if (req.method === "POST" && url.pathname === "/api/drawings/upload") return await handleDrawingUpload(req, res);
+    if (req.method === "GET" && url.pathname === "/api/drawings/file") return await handleDrawingFile(req, res, url);
+    if (req.method === "POST" && url.pathname === "/api/drawings/detach") return await handleDrawingDetach(req, res);
     if (req.method === "GET" && url.pathname === "/api/scn") return await handleScnGet(req, res);
     if (req.method === "POST" && url.pathname === "/api/scn/save") return await handleScnSave(req, res);
     if (req.method === "POST" && url.pathname === "/api/scn/delete") return await handleScnDelete(req, res);

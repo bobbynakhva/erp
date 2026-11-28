@@ -4,6 +4,23 @@
  */
 
 const QRCode = require('qrcode');
+const { deleteDrawingIfUnreferenced } = require('./drawing-engine');
+
+function escapeHtml(text) {
+  return String(text || '').replace(/[&<>"']/g, (m) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  })[m]);
+}
+
+function optNum(val) {
+  if (val === null || val === undefined || String(val).trim() === '') return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
+function optText(val) {
+  return String(val || '').trim();
+}
 
 function computeCapacityMetrics(cycleTimeSeconds, shiftHours = 8, oee = 0.90) {
   const ct = Math.max(0.1, Number(cycleTimeSeconds) || 10);
@@ -79,33 +96,35 @@ async function getRecipeList(pool, { factoryId, yearLabel, q = '', category = ''
   const lim = Math.max(1, Math.min(100, Number(limit) || 50));
   const off = Math.max(0, Number(offset) || 0);
 
-  const conditions = ['factory_id = $1'];
+  const conditions = ['r.factory_id = $1'];
   const params = [fid];
   let pIdx = 2;
 
   if (category && category !== 'ALL') {
-    conditions.push(`machine_category = $${pIdx++}`);
+    conditions.push(`r.machine_category = $${pIdx++}`);
     params.push(category);
   }
 
   if (q && q.trim()) {
-    conditions.push(`(recipe_code ILIKE $${pIdx} OR item_code ILIKE $${pIdx} OR item_name ILIKE $${pIdx} OR mach_name ILIKE $${pIdx} OR collet_spec ILIKE $${pIdx})`);
+    conditions.push(`(r.recipe_code ILIKE $${pIdx} OR r.item_code ILIKE $${pIdx} OR r.item_name ILIKE $${pIdx} OR r.mach_name ILIKE $${pIdx} OR r.collet_spec ILIKE $${pIdx})`);
     params.push(`%${q.trim()}%`);
     pIdx++;
   }
 
   const whereSql = conditions.join(' AND ');
   const sql = `
-    SELECT recipe_id, factory_id, year_label, recipe_code, item_code, item_name, drg_no,
-           machine_category, mach_name, controller_type, collet_spec, bar_feeder_stop_mm,
-           raw_material_grade, raw_bar_shape, raw_bar_size, cnc_program_no,
-           cycle_time_seconds, setup_time_mins, spindle_rpm, cutting_feed, coolant_type,
-           parting_blade_width_mm, traub_cam_profile, traub_gear_ratio,
-           tooling_layout, qc_critical_dimensions, approved_by_setter,
-           created_at, updated_at
-    FROM machine_setup_recipes
+    SELECT r.recipe_id, r.factory_id, r.year_label, r.recipe_code, r.item_code, r.item_name, r.drg_no,
+           r.machine_category, r.mach_name, r.controller_type, r.collet_spec, r.bar_feeder_stop_mm,
+           r.raw_material_grade, r.raw_bar_shape, r.raw_bar_size, r.cnc_program_no,
+           r.cycle_time_seconds, r.setup_time_mins, r.spindle_rpm, r.cutting_feed, r.coolant_type,
+           r.parting_blade_width_mm, r.traub_cam_profile, r.traub_gear_ratio,
+           r.tooling_layout, r.qc_critical_dimensions, r.approved_by_setter,
+           r.drawing_file_id, d.file_name AS drawing_file_name, d.mime_type AS drawing_mime_type, d.file_size AS drawing_file_size,
+           r.created_at, r.updated_at
+    FROM machine_setup_recipes r
+    LEFT JOIN engineering_drawings d ON d.factory_id = r.factory_id AND d.drawing_id = r.drawing_file_id
     WHERE ${whereSql}
-    ORDER BY recipe_id DESC
+    ORDER BY r.recipe_id DESC
     LIMIT $${pIdx++} OFFSET $${pIdx++};
   `;
   params.push(lim, off);
@@ -127,9 +146,13 @@ async function getRecipeById(pool, { factoryId, recipeId }) {
   const rid = Number(recipeId) || 0;
 
   const sql = `
-    SELECT *
-    FROM machine_setup_recipes
-    WHERE factory_id = $1 AND recipe_id = $2
+    SELECT r.*,
+           d.file_name AS drawing_file_name,
+           d.mime_type AS drawing_mime_type,
+           d.file_size AS drawing_file_size
+    FROM machine_setup_recipes r
+    LEFT JOIN engineering_drawings d ON d.factory_id = r.factory_id AND d.drawing_id = r.drawing_file_id
+    WHERE r.factory_id = $1 AND r.recipe_id = $2
     LIMIT 1;
   `;
   const res = await pool.query(sql, [fid, rid]);
@@ -140,28 +163,82 @@ async function getRecipeById(pool, { factoryId, recipeId }) {
   return row;
 }
 
+async function resolveDrawingFileId(pool, factoryId, rawDrawingFileId) {
+  const did = Number(rawDrawingFileId) || 0;
+  if (!did) return null;
+  const chk = await pool.query(
+    'SELECT drawing_id FROM engineering_drawings WHERE factory_id = $1 AND drawing_id = $2 LIMIT 1',
+    [factoryId, did]
+  );
+  if (!chk.rowCount) throw new Error('Attached drawing file not found for this factory.');
+  return did;
+}
+
 async function saveRecipe(pool, { factoryId, yearLabel, recipeData }) {
   const fid = Number(factoryId) || 1;
   const yl = yearLabel || '2026-27';
 
-  const recipeCode = (recipeData.recipe_code || '').trim();
-  const itemCode = (recipeData.item_code || '').trim();
-  const itemName = (recipeData.item_name || '').trim();
-  const machineCategory = recipeData.machine_category || 'CNC_TURNING';
-  const machName = (recipeData.mach_name || 'CNC-01').trim();
-  const colletSpec = (recipeData.collet_spec || 'Round 16mm').trim();
-  const cycleTimeSeconds = Math.max(0.1, Number(recipeData.cycle_time_seconds) || 14.0);
+  const recipeCode = optText(recipeData.recipe_code);
+  const itemCode = optText(recipeData.item_code);
+  const itemName = optText(recipeData.item_name);
+  const machineCategory = optText(recipeData.machine_category) || 'CNC_TURNING';
+  const machName = optText(recipeData.mach_name);
+  const colletSpec = optText(recipeData.collet_spec);
+  const cycleTimeRaw = optNum(recipeData.cycle_time_seconds);
 
-  if (!recipeCode) throw new Error('Recipe Code is required (e.g. RCP-B1-VALVE-01)');
+  if (!recipeCode) throw new Error('Recipe Code is required');
   if (!itemCode) throw new Error('Item Code is required');
-  if (!itemName) throw new Error('Item Name is required');
+  if (!itemName) throw new Error('Component Name is required');
+  if (!machName) throw new Error('Machine Name / ID is required');
+  if (!colletSpec) throw new Error('Collet / Holding Spec is required');
+  if (!cycleTimeRaw || cycleTimeRaw <= 0) throw new Error('Cycle Time (Seconds) must be greater than zero');
+  const cycleTimeSeconds = Math.max(0.1, cycleTimeRaw);
 
-  const toolingLayout = Array.isArray(recipeData.tooling_layout)
+  const drawingFileId = await resolveDrawingFileId(pool, fid, recipeData.drawing_file_id);
+
+  const rawStations = Array.isArray(recipeData.tooling_layout)
     ? recipeData.tooling_layout
     : (typeof recipeData.tooling_layout === 'string' ? JSON.parse(recipeData.tooling_layout || '[]') : []);
+  const toolingLayout = rawStations.filter(
+    (s) => s && (optText(s.operation) || optText(s.holder) || optText(s.insert_spec) || optText(s.grade) || optText(s.notes))
+  );
+
+  const values = [
+    recipeCode,
+    itemCode,
+    itemName,
+    optText(recipeData.drg_no),
+    machineCategory,
+    machName,
+    optText(recipeData.controller_type),
+    colletSpec,
+    optNum(recipeData.bar_feeder_stop_mm),
+    optText(recipeData.raw_material_grade),
+    optText(recipeData.raw_bar_shape),
+    optText(recipeData.raw_bar_size),
+    optText(recipeData.cnc_program_no),
+    cycleTimeSeconds,
+    optNum(recipeData.setup_time_mins),
+    optNum(recipeData.spindle_rpm),
+    optNum(recipeData.cutting_feed),
+    optText(recipeData.coolant_type),
+    optNum(recipeData.parting_blade_width_mm),
+    optText(recipeData.traub_cam_profile),
+    optText(recipeData.traub_gear_ratio),
+    JSON.stringify(toolingLayout),
+    optText(recipeData.qc_critical_dimensions),
+    optText(recipeData.approved_by_setter),
+    drawingFileId
+  ];
 
   if (recipeData.recipe_id) {
     const rid = Number(recipeData.recipe_id);
+    const prevQ = await pool.query(
+      'SELECT drawing_file_id FROM machine_setup_recipes WHERE factory_id = $1 AND recipe_id = $2 LIMIT 1',
+      [fid, rid]
+    );
+    const prevDrawingId = prevQ.rows[0]?.drawing_file_id || null;
+
     const sql = `
       UPDATE machine_setup_recipes
       SET recipe_code = $1, item_code = $2, item_name = $3, drg_no = $4,
@@ -171,27 +248,17 @@ async function saveRecipe(pool, { factoryId, yearLabel, recipeData }) {
           cycle_time_seconds = $14, setup_time_mins = $15, spindle_rpm = $16,
           cutting_feed = $17, coolant_type = $18, parting_blade_width_mm = $19,
           traub_cam_profile = $20, traub_gear_ratio = $21, tooling_layout = $22,
-          qc_critical_dimensions = $23, approved_by_setter = $24,
+          qc_critical_dimensions = $23, approved_by_setter = $24, drawing_file_id = $25,
           updated_at = CURRENT_TIMESTAMP
-      WHERE factory_id = $25 AND recipe_id = $26
+      WHERE factory_id = $26 AND recipe_id = $27
       RETURNING *;
     `;
-    const params = [
-      recipeCode, itemCode, itemName, recipeData.drg_no || '',
-      machineCategory, machName, recipeData.controller_type || 'Fanuc 0i-TF',
-      colletSpec, Number(recipeData.bar_feeder_stop_mm) || 38.5, recipeData.raw_material_grade || 'CW617N',
-      recipeData.raw_bar_shape || 'HEX', recipeData.raw_bar_size || '19mm Hex', recipeData.cnc_program_no || 'O1042',
-      cycleTimeSeconds, Number(recipeData.setup_time_mins) || 45, Number(recipeData.spindle_rpm) || 2800,
-      Number(recipeData.cutting_feed) || 0.08, recipeData.coolant_type || 'SOLUBLE_OIL_5PCT',
-      Number(recipeData.parting_blade_width_mm) || 2.0, recipeData.traub_cam_profile || '',
-      recipeData.traub_gear_ratio || '', JSON.stringify(toolingLayout),
-      recipeData.qc_critical_dimensions || '', recipeData.approved_by_setter || '',
-      fid, rid
-    ];
-    const res = await pool.query(sql, params);
-    const row = res.rows[0];
-    row.metrics = computeCapacityMetrics(row.cycle_time_seconds);
-    return row;
+    const res = await pool.query(sql, [...values, fid, rid]);
+    if (!res.rowCount) throw new Error('Recipe not found.');
+    if (prevDrawingId && prevDrawingId !== drawingFileId) {
+      await deleteDrawingIfUnreferenced(pool, { factoryId: fid, drawingId: prevDrawingId });
+    }
+    return await getRecipeById(pool, { factoryId: fid, recipeId: res.rows[0].recipe_id });
   } else {
     const sql = `
       INSERT INTO machine_setup_recipes (
@@ -200,45 +267,40 @@ async function saveRecipe(pool, { factoryId, yearLabel, recipeData }) {
         raw_material_grade, raw_bar_shape, raw_bar_size, cnc_program_no,
         cycle_time_seconds, setup_time_mins, spindle_rpm, cutting_feed, coolant_type,
         parting_blade_width_mm, traub_cam_profile, traub_gear_ratio, tooling_layout,
-        qc_critical_dimensions, approved_by_setter
+        qc_critical_dimensions, approved_by_setter, drawing_file_id
       ) VALUES (
         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
-        $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26
+        $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27
       )
       RETURNING *;
     `;
-    const params = [
-      fid, yl, recipeCode, itemCode, itemName, recipeData.drg_no || '',
-      machineCategory, machName, recipeData.controller_type || 'Fanuc 0i-TF',
-      colletSpec, Number(recipeData.bar_feeder_stop_mm) || 38.5, recipeData.raw_material_grade || 'CW617N',
-      recipeData.raw_bar_shape || 'HEX', recipeData.raw_bar_size || '19mm Hex', recipeData.cnc_program_no || 'O1042',
-      cycleTimeSeconds, Number(recipeData.setup_time_mins) || 45, Number(recipeData.spindle_rpm) || 2800,
-      Number(recipeData.cutting_feed) || 0.08, recipeData.coolant_type || 'SOLUBLE_OIL_5PCT',
-      Number(recipeData.parting_blade_width_mm) || 2.0, recipeData.traub_cam_profile || '',
-      recipeData.traub_gear_ratio || '', JSON.stringify(toolingLayout),
-      recipeData.qc_critical_dimensions || '', recipeData.approved_by_setter || ''
-    ];
-    const res = await pool.query(sql, params);
-    const row = res.rows[0];
-    row.metrics = computeCapacityMetrics(row.cycle_time_seconds);
-    return row;
+    const res = await pool.query(sql, [fid, yl, ...values]);
+    return await getRecipeById(pool, { factoryId: fid, recipeId: res.rows[0].recipe_id });
   }
 }
 
 async function deleteRecipe(pool, { factoryId, recipeId }) {
   const fid = Number(factoryId) || 1;
   const rid = Number(recipeId) || 0;
+  const prevQ = await pool.query(
+    'SELECT drawing_file_id FROM machine_setup_recipes WHERE factory_id = $1 AND recipe_id = $2 LIMIT 1',
+    [fid, rid]
+  );
+  const prevDrawingId = prevQ.rows[0]?.drawing_file_id || null;
   await pool.query('DELETE FROM machine_setup_recipes WHERE factory_id = $1 AND recipe_id = $2', [fid, rid]);
+  if (prevDrawingId) {
+    await deleteDrawingIfUnreferenced(pool, { factoryId: fid, drawingId: prevDrawingId });
+  }
   return { success: true };
 }
 
-async function generateSetupSheetHtml(recipe, company) {
+async function generateSetupSheetHtml(recipe, company, drawing = null) {
   const compName = (company && (company.comp_name || company.name)) || 'BHARANI BRASS INDUSTRIES';
   const compAddr = (company && (company.address || company.addr)) || 'Shed No. C, 2-95, Shankar Tekri, Udyognagar, Jamnagar - 361004 Gujarat';
   const metrics = computeCapacityMetrics(recipe.cycle_time_seconds);
 
   const qrDataUrl = await QRCode.toDataURL(
-    `TAMBA-SETUP:${recipe.recipe_code || ''}|PART:${recipe.item_code || ''}|REV:${recipe.drg_no || 'REV-01'}|MACH:${recipe.mach_name || ''}`,
+    `TAMBA-SETUP:${recipe.recipe_code || ''}|PART:${recipe.item_code || ''}|REV:${recipe.drg_no || '-'}|MACH:${recipe.mach_name || ''}`,
     { width: 110, margin: 1 }
   );
 
@@ -246,23 +308,44 @@ async function generateSetupSheetHtml(recipe, company) {
     ? recipe.tooling_layout
     : (typeof recipe.tooling_layout === 'string' ? JSON.parse(recipe.tooling_layout || '[]') : []);
 
-  const stationRows = stations.map((st, idx) => `
+  const stationRows = stations.length > 0 ? stations.map((st, idx) => `
     <tr style="border-bottom: 1px solid #cbd5e1; font-size: 11px;">
-      <td style="padding: 7px 8px; font-weight: 900; font-family: monospace; color: #0f172a; text-align: center; background: #f8fafc;">${st.station || `T0${idx + 1}`}</td>
-      <td style="padding: 7px 8px; font-weight: bold; color: #0f172a;">${st.operation || '-'}</td>
-      <td style="padding: 7px 8px; font-family: monospace;">${st.holder || '-'}</td>
-      <td style="padding: 7px 8px; font-family: monospace; font-weight: bold; color: #0369a1;">${st.insert_spec || '-'}</td>
-      <td style="padding: 7px 8px; font-size: 10.5px; color: #475569;">${st.grade || '-'}</td>
-      <td style="padding: 7px 8px; font-size: 10.5px; color: #64748b;">${st.notes || '-'}</td>
+      <td style="padding: 7px 8px; font-weight: 900; font-family: monospace; color: #0f172a; text-align: center; background: #f8fafc;">${escapeHtml(st.station || `T0${idx + 1}`)}</td>
+      <td style="padding: 7px 8px; font-weight: bold; color: #0f172a;">${escapeHtml(st.operation || '-')}</td>
+      <td style="padding: 7px 8px; font-family: monospace;">${escapeHtml(st.holder || '-')}</td>
+      <td style="padding: 7px 8px; font-family: monospace; font-weight: bold; color: #0369a1;">${escapeHtml(st.insert_spec || '-')}</td>
+      <td style="padding: 7px 8px; font-size: 10.5px; color: #475569;">${escapeHtml(st.grade || '-')}</td>
+      <td style="padding: 7px 8px; font-size: 10.5px; color: #64748b;">${escapeHtml(st.notes || '-')}</td>
     </tr>
-  `).join('');
+  `).join('') : `<tr><td colspan="6" style="padding: 10px; text-align: center; color: #64748b;">No tooling stations specified</td></tr>`;
+
+  const barSpec = [recipe.raw_bar_shape, recipe.raw_bar_size].filter(Boolean).join(' • ') || '-';
+  const coolantLabel = recipe.coolant_type ? String(recipe.coolant_type).replace(/_/g, ' ') : '-';
+  const catLabel = recipe.machine_category ? String(recipe.machine_category).replace(/_/g, ' ') : 'CNC TURNING';
+
+  let drawingSectionHtml = '';
+  if (drawing && drawing.file_data && String(drawing.mime_type || '').startsWith('image/')) {
+    const imgSrc = `data:${drawing.mime_type};base64,${Buffer.from(drawing.file_data).toString('base64')}`;
+    drawingSectionHtml = `
+      <div class="section-title" style="background: #1e293b;">ENGINEERING DRAWING REFERENCE (${escapeHtml(drawing.file_name || '')})</div>
+      <div style="border: 1px solid #cbd5e1; border-radius: 4px; padding: 8px; text-align: center; margin-bottom: 12px; background: #fff;">
+        <img src="${imgSrc}" alt="Engineering Drawing" style="max-width: 100%; max-height: 300px; object-fit: contain; display: block; margin: 0 auto;">
+      </div>
+    `;
+  } else if (recipe.drawing_file_name) {
+    drawingSectionHtml = `
+      <div style="border: 1px solid #cbd5e1; border-radius: 4px; padding: 6px 10px; font-size: 11px; background: #f8fafc; margin-bottom: 12px;">
+        <strong>Attached Engineering Drawing:</strong> ${escapeHtml(recipe.drawing_file_name)} (${escapeHtml(recipe.drawing_mime_type || 'PDF')})
+      </div>
+    `;
+  }
 
   return `
 <!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>Machine Setup Recipe Sheet - ${recipe.recipe_code}</title>
+  <title>Machine Setup Recipe Sheet - ${escapeHtml(recipe.recipe_code)}</title>
   <style>
     @page { size: A4 portrait; margin: 12mm 15mm; }
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; color: #0f172a; margin: 0; padding: 0; font-size: 11.5px; }
@@ -290,8 +373,8 @@ async function generateSetupSheetHtml(recipe, company) {
     <table class="header-table">
       <tr>
         <td style="width: 75%;">
-          <div style="font-size: 18px; font-weight: 900; letter-spacing: 0.5px; color: #0f172a;">${compName}</div>
-          <div style="font-size: 10px; color: #64748b; margin-top: 2px;">${compAddr}</div>
+          <div style="font-size: 18px; font-weight: 900; letter-spacing: 0.5px; color: #0f172a;">${escapeHtml(compName)}</div>
+          <div style="font-size: 10px; color: #64748b; margin-top: 2px;">${escapeHtml(compAddr)}</div>
           <div style="font-size: 13px; font-weight: 800; color: #0f766e; margin-top: 6px;">
             TOOLING &amp; MACHINE SETUP RECIPE SHEET &bull; REPEAT ORDER MASTER
           </div>
@@ -306,52 +389,52 @@ async function generateSetupSheetHtml(recipe, company) {
     <table class="meta-table">
       <tr>
         <td class="meta-label">Recipe Code:</td>
-        <td class="meta-val" style="color: #0f766e; font-size: 12px;">${recipe.recipe_code}</td>
+        <td class="meta-val" style="color: #0f766e; font-size: 12px;">${escapeHtml(recipe.recipe_code)}</td>
         <td class="meta-label">Machine Category:</td>
-        <td class="meta-val">${recipe.machine_category.replace('_', ' ')}</td>
+        <td class="meta-val">${escapeHtml(catLabel)}</td>
       </tr>
       <tr>
         <td class="meta-label">Component Name:</td>
-        <td class="meta-val">${recipe.item_name}</td>
+        <td class="meta-val">${escapeHtml(recipe.item_name)}</td>
         <td class="meta-label">Machine ID / Model:</td>
-        <td class="meta-val">${recipe.mach_name}</td>
+        <td class="meta-val">${escapeHtml(recipe.mach_name)}</td>
       </tr>
       <tr>
         <td class="meta-label">Part / Item Code:</td>
-        <td class="meta-val">${recipe.item_code}</td>
+        <td class="meta-val">${escapeHtml(recipe.item_code)}</td>
         <td class="meta-label">CNC Controller:</td>
-        <td class="meta-val">${recipe.controller_type || 'Fanuc 0i-TF'}</td>
+        <td class="meta-val">${escapeHtml(recipe.controller_type || '-')}</td>
       </tr>
       <tr>
         <td class="meta-label">Drawing Rev #:</td>
-        <td class="meta-val">${recipe.drg_no || 'REV-01'}</td>
+        <td class="meta-val">${escapeHtml(recipe.drg_no || '-')}</td>
         <td class="meta-label">CNC Program #:</td>
-        <td class="meta-val" style="color: #6d28d9;">${recipe.cnc_program_no || 'O1042'}</td>
+        <td class="meta-val" style="color: #6d28d9;">${escapeHtml(recipe.cnc_program_no || '-')}</td>
       </tr>
       <tr>
         <td class="meta-label">Raw Material Grade:</td>
-        <td class="meta-val">${recipe.raw_material_grade}</td>
+        <td class="meta-val">${escapeHtml(recipe.raw_material_grade || '-')}</td>
         <td class="meta-label">Collet / Holding Spec:</td>
-        <td class="meta-val" style="color: #b45309;">${recipe.collet_spec}</td>
+        <td class="meta-val" style="color: #b45309;">${escapeHtml(recipe.collet_spec)}</td>
       </tr>
       <tr>
         <td class="meta-label">Bar Profile &amp; Size:</td>
-        <td class="meta-val">${recipe.raw_bar_shape} &bull; ${recipe.raw_bar_size}</td>
+        <td class="meta-val">${escapeHtml(barSpec)}</td>
         <td class="meta-label">Bar Feeder Stopper:</td>
-        <td class="meta-val">${recipe.bar_feeder_stop_mm} mm</td>
+        <td class="meta-val">${recipe.bar_feeder_stop_mm != null ? `${recipe.bar_feeder_stop_mm} mm` : '-'}</td>
       </tr>
       <tr>
         <td class="meta-label">Coolant Type:</td>
-        <td class="meta-val">${recipe.coolant_type.replace(/_/g, ' ')}</td>
+        <td class="meta-val">${escapeHtml(coolantLabel)}</td>
         <td class="meta-label">Parting Blade Width:</td>
-        <td class="meta-val">${recipe.parting_blade_width_mm} mm (Kerf Loss)</td>
+        <td class="meta-val">${recipe.parting_blade_width_mm != null ? `${recipe.parting_blade_width_mm} mm (Kerf Loss)` : '-'}</td>
       </tr>
       ${recipe.machine_category === 'TRAUB_AUTOMAT' ? `
       <tr>
         <td class="meta-label">Traub Cam Profile:</td>
-        <td class="meta-val">${recipe.traub_cam_profile || '-'}</td>
+        <td class="meta-val">${escapeHtml(recipe.traub_cam_profile || '-')}</td>
         <td class="meta-label">Traub Gear Ratio:</td>
-        <td class="meta-val">${recipe.traub_gear_ratio || '-'}</td>
+        <td class="meta-val">${escapeHtml(recipe.traub_gear_ratio || '-')}</td>
       </tr>
       ` : ''}
     </table>
@@ -368,6 +451,8 @@ async function generateSetupSheetHtml(recipe, company) {
         Daily (24h): <span>${metrics.dailyTarget.toLocaleString()} pcs</span>
       </div>
     </div>
+
+    ${drawingSectionHtml}
 
     <!-- Tooling Station Layout Table -->
     <div class="section-title">TOOLING STATION &amp; INSERT SPECIFICATIONS LAYOUT</div>
@@ -391,7 +476,7 @@ async function generateSetupSheetHtml(recipe, company) {
     <div class="section-title" style="background: #334155;">QUALITY &amp; CRITICAL METROLOGY CHECKPOINTS (SHOPFLOOR FIRST-PIECE APPROVAL)</div>
     <div style="border: 1px solid #cbd5e1; border-radius: 4px; padding: 8px 12px; font-size: 11px; background: #f8fafc; margin-bottom: 12px;">
       <div style="font-weight: bold; color: #0f172a; margin-bottom: 3px;">Mandatory Dimensions &amp; Thread Gauge Verifications:</div>
-      <div style="color: #334155; line-height: 1.4;">${recipe.qc_critical_dimensions || 'All critical dimensions per drawing revision. Verify threads with calibrated Go/No-Go plug and ring gauges.'}</div>
+      <div style="color: #334155; line-height: 1.4;">${escapeHtml(recipe.qc_critical_dimensions || 'All critical dimensions per drawing revision. Verify threads with calibrated Go/No-Go plug and ring gauges.')}</div>
     </div>
 
     <!-- Signoffs -->
@@ -399,7 +484,7 @@ async function generateSetupSheetHtml(recipe, company) {
       <tr>
         <td>
           <div style="font-weight: bold; color: #475569;">Tool Room Setter Approval:</div>
-          <div style="margin-top: 18px; font-weight: bold; color: #0f172a;">${recipe.approved_by_setter || 'Tool Room Master Setter'}</div>
+          <div style="margin-top: 18px; font-weight: bold; color: #0f172a;">${escapeHtml(recipe.approved_by_setter || 'Tool Room Master Setter')}</div>
         </td>
         <td>
           <div style="font-weight: bold; color: #475569;">Machine Operator / Machinist:</div>
