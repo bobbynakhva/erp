@@ -10189,6 +10189,100 @@ async function poVendorItems(session, vendorCode) {
   return fallback.rows;
 }
 
+async function poEnquiries(session, vendorCode) {
+  if (!(await relationExists("enquiry"))) return [];
+  const res = await pool.query(
+    `SELECT e.enq_id, e.enq_no, e.enq_date, e.vendor_code, v.vendor_name,
+            e.kind_attn, e.test_cert, e.no_of_items, e.tot_val,
+            EXISTS (
+              SELECT 1 FROM purch_po p
+              WHERE p.factory_id = e.factory_id
+                AND p.year_label = e.year_label
+                AND p.vendor_code = e.vendor_code
+                AND LOWER(TRIM(COALESCE(p.ref_quote_no, ''))) = LOWER(TRIM(COALESCE(e.enq_no, '')))
+            ) AS has_po
+     FROM enquiry e
+     LEFT JOIN vendor v
+       ON v.factory_id = e.factory_id AND v.year_label = e.year_label AND v.vendor_code = e.vendor_code
+     WHERE e.factory_id = $1 AND e.year_label = $2
+       AND ($3::int = 0 OR e.vendor_code = $3)
+     ORDER BY e.enq_id DESC
+     LIMIT 200`,
+    [session.factory_id, session.year_label, vendorCode || 0]
+  );
+  return res.rows.map((r) => ({
+    id: Number(r.enq_id),
+    no: r.enq_no || "",
+    date: enqDay(r.enq_date),
+    vendorCode: Number(r.vendor_code) || 0,
+    vendorName: r.vendor_name || "",
+    attn: r.kind_attn || "",
+    cert: r.test_cert === true,
+    noOfItems: Number(r.no_of_items) || 0,
+    totVal: Number(r.tot_val) || 0,
+    hasPo: r.has_po === true
+  }));
+}
+
+async function handlePoEnquiryDetails(req, res, url) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+  const enqId = Number(url.searchParams.get("id") || 0);
+  if (!enqId) return sendJson(res, 400, { error: "Missing enquiry id." });
+
+  const head = await pool.query(
+    `SELECT e.enq_id, e.enq_no, e.enq_date, e.vendor_code, v.vendor_name,
+            e.kind_attn, e.test_cert, e.remark
+     FROM enquiry e
+     LEFT JOIN vendor v
+       ON v.factory_id = e.factory_id AND v.year_label = e.year_label AND v.vendor_code = e.vendor_code
+     WHERE e.factory_id = $1 AND e.year_label = $2 AND e.enq_id = $3`,
+    [session.factory_id, session.year_label, enqId]
+  );
+  if (head.rowCount === 0) return sendJson(res, 404, { error: "Enquiry not found." });
+  const h = head.rows[0];
+
+  const linesRes = await pool.query(
+    `SELECT es.sl_no, es.item_id, es.uom, es.moq, es.rate,
+            i.item_code, i.item_name, i.measure_unit, i.category_code,
+            (SELECT COALESCE(SUM(st.bal_qty), 0) FROM store_add_sub st
+             WHERE st.factory_id = es.factory_id AND st.year_label = es.year_label AND st.item_id = es.item_id) AS current_stock
+     FROM enquiry_sub es
+     LEFT JOIN item i
+       ON i.factory_id = es.factory_id AND i.year_label = es.year_label AND i.item_id = es.item_id
+     WHERE es.factory_id = $1 AND es.year_label = $2 AND es.enq_id = $3
+     ORDER BY es.sl_no, es.item_id`,
+    [session.factory_id, session.year_label, enqId]
+  );
+
+  sendJson(res, 200, {
+    ok: true,
+    enquiry: {
+      id: Number(h.enq_id),
+      no: h.enq_no || "",
+      date: enqDay(h.enq_date),
+      vendorCode: Number(h.vendor_code) || 0,
+      vendorName: h.vendor_name || "",
+      attn: h.kind_attn || "",
+      cert: h.test_cert === true,
+      remark: h.remark || "",
+      lines: linesRes.rows
+        .filter((r) => r.item_code)
+        .map((r) => ({
+          id: Number(r.item_id),
+          code: r.item_code,
+          name: r.item_name || "",
+          uom: r.uom || r.measure_unit || "",
+          qty: Number(r.moq) || 0,
+          rate: Number(r.rate) || 0,
+          discount: 0,
+          catCode: Number(r.category_code) || 0,
+          currentStock: Number(r.current_stock) || 0
+        }))
+    }
+  });
+}
+
 async function poBundle(session, poId, vendorCodeOverride) {
   const prefix = await pool.query(
     "SELECT prefix_po, retrk_rej_purch FROM misc WHERE factory_id = $1 AND year_label = $2",
@@ -10294,7 +10388,11 @@ async function poBundle(session, poId, vendorCodeOverride) {
   }
 
   const vCode = vendorCodeOverride || (note ? note.vendorCode : (vendors.rows[0] ? Number(vendors.rows[0].vendor_code) : 0));
-  const items = await poVendorItems(session, vCode);
+  const enqVendorCode = note ? Number(note.vendorCode || 0) : (vendorCodeOverride || 0);
+  const [items, enquiries] = await Promise.all([
+    poVendorItems(session, vCode),
+    poEnquiries(session, enqVendorCode)
+  ]);
 
   return {
     prefix: prefix.rowCount ? String(prefix.rows[0].prefix_po || "").trim() : "",
@@ -10305,6 +10403,7 @@ async function poBundle(session, poId, vendorCodeOverride) {
     measurements: measurements.rows.map((m) => m.measure_code),
     attentions: attentions.rows.map((a) => a.kind_attn),
     items: items.map((i) => ({ id: Number(i.item_id), code: i.item_code, name: i.item_name, uom: i.measure_unit, rate: Number(i.rate) || 0, catCode: Number(i.category_code) || 0, currentStock: Number(i.current_stock) || 0 })),
+    enquiries,
     ids: ids.rows.map((r) => Number(r.poid)),
     next,
     note
@@ -10382,7 +10481,10 @@ async function handlePoVendorItems(req, res, url) {
   const session = await openSession(req);
   if (!session) return sendJson(res, 401, { error: "Sign in first." });
   const vendorCode = Number(url.searchParams.get("vendor") || 0);
-  const items = await poVendorItems(session, vendorCode);
+  const [items, enquiries] = await Promise.all([
+    poVendorItems(session, vendorCode),
+    poEnquiries(session, vendorCode)
+  ]);
   sendJson(res, 200, {
     items: items.map((i) => ({
       id: Number(i.item_id),
@@ -10392,7 +10494,8 @@ async function handlePoVendorItems(req, res, url) {
       rate: Number(i.rate) || 0,
       catCode: Number(i.category_code) || 0,
       currentStock: Number(i.current_stock) || 0
-    }))
+    })),
+    enquiries
   });
 }
 
@@ -32986,6 +33089,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/api/enquiry/delete") return await handleEnqDelete(req, res);
     if (req.method === "GET" && url.pathname === "/api/po") return await handlePoGet(req, res, url);
     if (req.method === "GET" && url.pathname === "/api/po/vendor-items") return await handlePoVendorItems(req, res, url);
+    if (req.method === "GET" && url.pathname === "/api/po/enquiry") return await handlePoEnquiryDetails(req, res, url);
     if (req.method === "POST" && url.pathname === "/api/po/save") return await handlePoSave(req, res);
     if (req.method === "POST" && url.pathname === "/api/po/delete") return await handlePoDelete(req, res);
     if (req.method === "GET" && url.pathname === "/api/grn") return await handleGrnGet(req, res, url);
