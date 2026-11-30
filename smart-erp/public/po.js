@@ -200,15 +200,99 @@
     document.querySelector("#po-attn-list").innerHTML = [...new Set(names)].map((name) => `<option value="${esc(name)}"></option>`).join("");
   }
 
+  function fillEnquiryList(selectedId = "") {
+    const el = document.querySelector("#po-enquiry");
+    if (!el) return;
+    const rows = data.enquiries || [];
+    el.innerHTML = `<option value="">-- Select Enquiry (Optional) --</option>${rows.map((e) => {
+      const badge = e.hasPo ? " (PO Created)" : "";
+      const dateStr = e.date ? ` (${e.date})` : "";
+      const vendorStr = e.vendorName ? ` - ${e.vendorName}` : "";
+      const itemsStr = ` [${e.noOfItems || 0} items]`;
+      return `<option value="${e.id}">${esc(`${e.no}${dateStr}${vendorStr}${itemsStr}${badge}`)}</option>`;
+    }).join("")}`;
+    if (selectedId && rows.some((e) => String(e.id) === String(selectedId))) {
+      el.value = String(selectedId);
+    }
+  }
+
   async function onVendorChange() {
     const vendorCode = Number(document.querySelector("#po-vendor").value) || 0;
-    if (vendorCode) {
-      const resp = await fetch(`/api/po/vendor-items?vendor=${vendorCode}`);
-      if (resp.ok) {
-        const res = await resp.json();
-        data.items = res.items || [];
+    const enqSel = document.querySelector("#po-enquiry");
+    const prevEnq = enqSel ? enqSel.value : "";
+    const resp = await fetch(`/api/po/vendor-items?vendor=${vendorCode}`);
+    if (resp.ok) {
+      const res = await resp.json();
+      if (vendorCode || (res.items && res.items.length)) data.items = res.items || [];
+      if (Array.isArray(res.enquiries)) data.enquiries = res.enquiries;
+      fillEnquiryList(prevEnq);
+    }
+  }
+
+  async function applyEnquiry(enqId) {
+    const id = Number(enqId) || 0;
+    if (!id) return;
+    const resp = await fetch(`/api/po/enquiry?id=${id}`);
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({}));
+      window.alert(err.error || "Could not load enquiry details.");
+      return;
+    }
+    const res = await resp.json();
+    const enq = res.enquiry;
+    if (!enq) return;
+
+    const hasExistingLines = lines.some((l) => l && (l.code || l.name || Number(l.qty) > 0));
+    if (hasExistingLines && !window.confirm(`Replace current PO items with items from Enquiry ${enq.no}?`)) {
+      const el = document.querySelector("#po-enquiry");
+      if (el) el.value = "";
+      return;
+    }
+
+    if (enq.vendorCode) {
+      document.querySelector("#po-vendor").value = String(enq.vendorCode);
+      await onVendorChange();
+    }
+
+    document.querySelector("#po-quote-no").value = enq.no || "";
+    document.querySelector("#po-quote-date").value = enq.date || "";
+    if (!document.querySelector("#po-attn").value.trim() && enq.attn) {
+      document.querySelector("#po-attn").value = enq.attn;
+    }
+    document.querySelector("#po-cert").checked = Boolean(enq.cert);
+
+    const existingCodes = new Set((data.items || []).map((i) => i.code));
+    for (const line of enq.lines || []) {
+      if (line.code && !existingCodes.has(line.code)) {
+        existingCodes.add(line.code);
+        data.items.push({
+          id: line.id || 0,
+          code: line.code,
+          name: line.name || "",
+          uom: line.uom || "",
+          rate: Number(line.rate) || 0,
+          catCode: Number(line.catCode) || 0,
+          currentStock: Number(line.currentStock) || 0
+        });
       }
     }
+
+    lines = (enq.lines || []).map((line) => ({
+      code: line.code || "",
+      name: line.name || "",
+      uom: line.uom || "",
+      qty: line.qty ? String(line.qty) : "",
+      rate: line.rate !== undefined && line.rate !== null ? String(line.rate) : "",
+      discount: "0",
+      dueDate: today(),
+      currentStock: Number(line.currentStock) || 0
+    }));
+
+    fillEnquiryList(String(enq.id));
+    paint();
+    total();
+    calcCurrency();
+    attentions();
   }
 
   function fillLists() {
@@ -216,6 +300,7 @@
     document.querySelector("#po-cost-center").innerHTML = `<option value=""></option>${(data.costCenters || []).map((row) => `<option value="${row.id}">${esc(row.name)}</option>`).join("")}`;
     document.querySelector("#po-curr").innerHTML = `${(data.currencies || []).map((row) => `<option value="${row.id}">${esc(row.name)}</option>`).join("")}`;
     document.querySelector("#po-prefix").value = data.prefix || "";
+    fillEnquiryList();
   }
 
   function apply(next, blank) {
@@ -260,6 +345,32 @@
     paint();
     total();
     calcCurrency();
+
+    const badge = document.querySelector("#po-status-badge");
+    if (badge) {
+      if (blank || !note) {
+        badge.style.display = "none";
+      } else {
+        badge.style.display = "inline-flex";
+        const isClosed = note.potally === true || note.isClosed === true;
+        let totalQty = 0;
+        let pendingQty = 0;
+        for (const l of lines) {
+          totalQty += Number(l.qty) || 0;
+          pendingQty += Number(l.qtyToReci) || 0;
+        }
+        if (isClosed || (totalQty > 0 && pendingQty <= 0)) {
+          badge.className = "order-status-pill status-closed";
+          badge.innerHTML = '<span class="status-dot"></span><span class="status-label">Fulfilled</span>';
+        } else if (pendingQty < totalQty && totalQty > 0) {
+          badge.className = "order-status-pill status-partial";
+          badge.innerHTML = '<span class="status-dot"></span><span class="status-label">Partially Received</span>';
+        } else {
+          badge.className = "order-status-pill status-open";
+          badge.innerHTML = '<span class="status-dot"></span><span class="status-label">Open PO</span>';
+        }
+      }
+    }
 
     if (note && note.purchVal) {
       document.querySelector("#po-total").value = money(note.purchVal);
@@ -465,6 +576,11 @@
     });
   });
 
+  document.querySelector("#po-enquiry").addEventListener("change", (event) => {
+    const val = event.target.value;
+    if (val) applyEnquiry(val);
+  });
+
   document.querySelector("#po-curr").addEventListener("change", calcCurrency);
 
   document.querySelector("#po-new").addEventListener("click", () => open("?new=1"));
@@ -656,6 +772,12 @@
   window.openPo = function openPo(isNew) {
     panel.hidden = false;
     open(isNew ? "?new=1" : "");
+  };
+
+  window.openPoFromEnquiry = async function openPoFromEnquiry(enqId) {
+    panel.hidden = false;
+    await open("?new=1");
+    await applyEnquiry(enqId);
   };
   window.openPO = window.openPo;
 

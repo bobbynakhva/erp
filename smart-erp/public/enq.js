@@ -193,6 +193,7 @@
     document.querySelector("#enq-new").disabled = !saved && blank;
     document.querySelector("#enq-modify").disabled = !saved;
     document.querySelector("#enq-delete").disabled = !saved;
+    document.querySelector("#enq-to-po").disabled = !saved;
     document.querySelector("#enq-save").disabled = false;
     const corres = document.querySelector("#enq .corres");
     corres.hidden = !saved;
@@ -413,6 +414,13 @@
     panel.hidden = false;
     open("");
   };
+
+  document.querySelector("#enq-to-po").addEventListener("click", () => {
+    if (!data || !data.note || !data.note.id) return;
+    const enqId = data.note.id;
+    if (window.closeEnq) window.closeEnq();
+    if (window.openPoFromEnquiry) window.openPoFromEnquiry(enqId);
+  });
   window.closeEnq = function closeEnq() {
     menu.hidden = true;
     panel.hidden = true;

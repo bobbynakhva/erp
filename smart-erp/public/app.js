@@ -28,6 +28,7 @@ const FORM_RIGHTS = {
   frmProdnWOIssue: "mnuIWOiss",
   frmProdnWOReturn: "mnuIWOret",
   frmProdnStoreCrNote: "mnuProdnStoreCrNote",
+  frmRouteTraveler: "mnuRouteTraveler",
   frmAssmReqAnaly: "mnuAssmReqAnaly",
   frmMatReqAnaly: "mnuMatlReqAnaly",
   frmPlanY: "mnuPlanChart",
@@ -72,7 +73,11 @@ const FORM_RIGHTS = {
   frmInspection: "mnuInsMfgLabRand",
   frmInspectionInde: "mnuInsMfgLabIndivi",
   frmInspectionSC: "mnuInsSubCon",
-  frmInspectionIn: "mnuInsCommon"
+  frmInspectionIn: "mnuInsCommon",
+  frmSpectroMTC: "mnuInsCommon",
+  frmPackingSlip: "mnuSalesDC",
+  frmGaugeRegister: "mnuCalibrate",
+  frmMachineRecipe: "frmMachine"
 };
 
 const MENUS = {
@@ -90,6 +95,7 @@ const MENUS = {
     ]},
     { label: "General", children: [
       { label: "Machine", form: "frmMachine" },
+      { label: "Machine Setup & Tooling Recipe", form: "frmMachineRecipe" },
       { label: "Customer (Sales/Labour)", form: "frmCustomer" },
       { label: "Supplier (SubContract)", form: "frmSupplier" },
       { label: "Vendor (Purchase)", form: "frmVendor" }
@@ -115,7 +121,10 @@ const MENUS = {
     { label: "Production Log", form: "frmProdn" },
     { label: "Internal Work Order cum Material Issue", form: "frmProdnWOIssue" },
     { label: "Produced Material - Return", form: "frmProdnWOReturn" },
-    { label: "Store Credit Note", form: "frmProdnStoreCrNote" }
+    { label: "Store Credit Note", form: "frmProdnStoreCrNote" },
+    { label: "Digital Route Card & QR Traveler", form: "frmRouteTraveler" },
+    { label: "Piece-Count Weighing & Box Packing", form: "frmPackingSlip" },
+    { label: "Machine Setup & Tooling Recipe", form: "frmMachineRecipe" }
   ],
   planning: [
     { label: "Assembly - Requirement Analysis", form: "frmAssmReqAnaly" },
@@ -137,7 +146,7 @@ const MENUS = {
     { label: "Enquiry", form: "frmEnquiry" },
     { label: "Purchase Order - Outgoing", form: "frmPurchasePO" },
     { label: "Goods Received Note", form: "frmPurchaseGRN" },
-    { label: "Store Credit Note", form: "frmPurchStoreCrNote" },
+    { label: "Material Inspection & Acceptance (SCN)", form: "frmPurchStoreCrNote" },
     { label: "Invoice Inwards", form: "frmInvoicePurch" }
   ],
   sales: [
@@ -145,7 +154,8 @@ const MENUS = {
     { label: "Manufacturing", children: [
       { label: "Purchase Order - Inwards", form: "frmMfgPO" },
       { label: "DC", form: "frmDC" },
-      { label: "Invoice", form: "frmInvoice" }
+      { label: "Invoice", form: "frmInvoice" },
+      { label: "Piece-Count Weighing & Box Packing", form: "frmPackingSlip" }
     ]},
     { label: "Labour", children: [
       { label: "Work Order - Inwards", form: "frmLabourPO" },
@@ -158,9 +168,15 @@ const MENUS = {
     { label: "Work Order - Outwards", form: "frmSubConPO" },
     { label: "DC Outwards", form: "frmDCSubConOut" },
     { label: "Goods Received Note", form: "frmDCSubConIn" },
-    { label: "Store Credit Note", form: "frmDcSubConStoreCrNote" },
+    { label: "SubContract Material Inspection & Acceptance (SCN)", form: "frmDcSubConStoreCrNote" },
     { label: "Invoice Inwards", form: "frmInvoiceSC" }
   ],
+  get subcontract() {
+    return this.contract;
+  },
+  set subcontract(v) {
+    this.contract = v;
+  },
   cash: [
     { label: "Payments", form: "frmPayments" },
     { label: "Receipts", form: "frmReceipts" },
@@ -176,22 +192,27 @@ const MENUS = {
     { label: "Maintenance Schedule", form: "frmMaintain" },
     { label: "Maintenance Process", form: "frmMaintainPro" },
     { label: "BreakDown Maintenance", form: "frmBrkDnMaint" },
-    { label: "Calibration History and Maintenance", form: "frmCalibrate" }
+    { label: "Calibration History and Maintenance", form: "frmCalibrate" },
+    { label: "Thread Gauge Calibration & Wear Register", form: "frmGaugeRegister" }
   ],
   inspection: [
+    { label: "Incoming Material (Purchase SCN)", form: "frmPurchStoreCrNote" },
     { label: "Manufacturing & Labour", children: [
       { label: "Random Samples", form: "frmInspection" },
       { label: "Individual Samples", form: "frmInspectionInde" }
     ]},
     { label: "SubContract", form: "frmInspectionSC" },
-    { label: "Inspection COMMON", form: "frmInspectionIn" }
+    { label: "Inspection COMMON", form: "frmInspectionIn" },
+    { label: "Spectro Chemical Analysis & MTC 3.1", form: "frmSpectroMTC" },
+    { label: "Thread Gauge Calibration & Wear Life Register", form: "frmGaugeRegister" }
   ],
   utilities: [
     { label: "Conversion", form: "frmConv" },
     { label: "GST Tax Returns (GSTR-1 & GSTR-3B)", form: "frmGSTReports" },
     { label: "Security & Audit Trail", form: "frmAuditTrail" },
     { label: "WhatsApp & Email Dispatch Hub", form: "frmNotificationHub" },
-    { label: "Barcode & QR Label Center", form: "frmBarcodeHub" }
+    { label: "Barcode & QR Label Center", form: "frmBarcodeHub" },
+    { label: "User Guide & Knowledge Base", form: "frmUserGuide" }
   ]
 };
 
@@ -287,12 +308,16 @@ function showMain(session) {
   loginWindow.hidden = true;
   closed.hidden = true;
   mainWindow.hidden = false;
+  if (window.manufacturerOnboarding) window.manufacturerOnboarding.check();
   notice.hidden = true;
   menuRights = session.rights || {};
-  const roleDisplay = session.role_name ? ` [${session.role_name}]` : (session.role_key ? ` [${session.role_key}]` : "");
+  window.currentSession = session;
+  const roleName = session.role_name || session.roleName;
+  const roleKey = session.role_key || session.roleKey;
+  const roleDisplay = roleName ? ` [${roleName}]` : (roleKey ? ` [${roleKey}]` : "");
   who.textContent = "User: " + session.username + roleDisplay + "\nLogged In: " + formatLoggedIn(session.loggedInAt);
-  if (window.initDashboard) window.initDashboard();
-  else if (window.loadDashboard) window.loadDashboard();
+  if (window.initDashboard) window.initDashboard(session);
+  else if (window.loadDashboard) window.loadDashboard(session);
   if (!session.rightsMissing) return;
   document.querySelector("#info-title").textContent = session.factoryName || "Tamba ERP";
   document.querySelector("#info-text").textContent = "User Rights for You has not been Made Contact Your Administrator";
@@ -343,6 +368,11 @@ function renderMenu(items, anchor) {
       if (item.form !== "frmProdnWOIssue" && window.closeIwo) window.closeIwo();
       if (item.form !== "frmProdnWOReturn" && window.closeIwoReturn) window.closeIwoReturn();
       if (item.form !== "frmProdnStoreCrNote" && window.closeScn) window.closeScn();
+      if (item.form !== "frmRouteTraveler" && window.closeTravelerHub) window.closeTravelerHub();
+      if (item.form !== "frmSpectroMTC" && window.closeSpectroHub) window.closeSpectroHub();
+      if (item.form !== "frmPackingSlip" && window.closePackingHub) window.closePackingHub();
+      if (item.form !== "frmGaugeRegister" && window.closeGaugeHub) window.closeGaugeHub();
+      if (item.form !== "frmMachineRecipe" && window.closeRecipeHub) window.closeRecipeHub();
       if (item.form !== "frmAssmReqAnaly" && window.closeAssm) window.closeAssm();
       if (item.form !== "frmMatReqAnaly" && window.closeMat) window.closeMat();
       if (item.form !== "frmPlanY" && window.closePlan) window.closePlan();
@@ -735,19 +765,23 @@ function renderMenu(items, anchor) {
         return;
       }
       if (item.form === "frmPayments") {
-        if (window.openPayments) window.openPayments();
+        if (window.openCashflowHub) window.openCashflowHub("voucher", "Payment");
+        else if (window.openPayments) window.openPayments();
         return;
       }
       if (item.form === "frmReceipts") {
-        if (window.openReceipts) window.openReceipts();
+        if (window.openCashflowHub) window.openCashflowHub("voucher", "Receipt");
+        else if (window.openReceipts) window.openReceipts();
         return;
       }
       if (item.form === "frmBankTrans") {
-        if (window.openBankTrans) window.openBankTrans();
+        if (window.openCashflowHub) window.openCashflowHub("batch");
+        else if (window.openBankTrans) window.openBankTrans();
         return;
       }
       if (item.form === "frmAdvAdjust") {
-        if (window.openAdvAdjust) window.openAdvAdjust();
+        if (window.openCashflowHub) window.openCashflowHub("advadjust");
+        else if (window.openAdvAdjust) window.openAdvAdjust();
         return;
       }
       if (item.form === "frmInspection") {
@@ -814,6 +848,10 @@ function renderMenu(items, anchor) {
         if (window.openBarcodeModal) window.openBarcodeModal();
         return;
       }
+      if (item.form === "frmUserGuide") {
+        if (window.openUserGuide) window.openUserGuide();
+        return;
+      }
       if (item.form === "frmEstimation") {
         if (window.closeCompany) window.closeCompany();
         if (window.closeProdn) window.closeProdn();
@@ -868,6 +906,46 @@ function renderMenu(items, anchor) {
         if (window.closeProdn) window.closeProdn();
         if (window.closeScn) window.closeScn();
         window.openIwo();
+        return;
+      }
+      if (item.form === "frmRouteTraveler") {
+        if (window.closeCompany) window.closeCompany();
+        if (window.closeProdn) window.closeProdn();
+        if (window.closeIwo) window.closeIwo();
+        if (window.closeScn) window.closeScn();
+        if (window.openTravelerHub) window.openTravelerHub();
+        return;
+      }
+      if (item.form === "frmSpectroMTC") {
+        if (window.closeCompany) window.closeCompany();
+        if (window.closeProdn) window.closeProdn();
+        if (window.closeIwo) window.closeIwo();
+        if (window.closeScn) window.closeScn();
+        if (window.openSpectroHub) window.openSpectroHub();
+        return;
+      }
+      if (item.form === "frmPackingSlip") {
+        if (window.closeCompany) window.closeCompany();
+        if (window.closeProdn) window.closeProdn();
+        if (window.closeIwo) window.closeIwo();
+        if (window.closeScn) window.closeScn();
+        if (window.openPackingHub) window.openPackingHub();
+        return;
+      }
+      if (item.form === "frmGaugeRegister") {
+        if (window.closeCompany) window.closeCompany();
+        if (window.closeProdn) window.closeProdn();
+        if (window.closeIwo) window.closeIwo();
+        if (window.closeScn) window.closeScn();
+        if (window.openGaugeHub) window.openGaugeHub();
+        return;
+      }
+      if (item.form === "frmMachineRecipe") {
+        if (window.closeCompany) window.closeCompany();
+        if (window.closeProdn) window.closeProdn();
+        if (window.closeIwo) window.closeIwo();
+        if (window.closeScn) window.closeScn();
+        if (window.openRecipeHub) window.openRecipeHub();
         return;
       }
       if (item.form === "frmProdn") {
@@ -984,6 +1062,26 @@ function renderMenu(items, anchor) {
 document.querySelectorAll(".sidebar button[data-menu]").forEach((button) => {
   button.addEventListener("click", (event) => {
     event.stopPropagation();
+    if (button.dataset.menu === "cash") {
+      hidePopup();
+      if (typeof window.toggleDashboard === "function") {
+        window.toggleDashboard(false);
+      }
+      if (window.openCashflowHub) {
+        window.openCashflowHub();
+        return;
+      }
+    }
+    if (button.dataset.menu === "guide") {
+      hidePopup();
+      if (typeof window.toggleDashboard === "function") {
+        window.toggleDashboard(false);
+      }
+      if (window.openUserGuide) {
+        window.openUserGuide();
+        return;
+      }
+    }
     const rect = button.getBoundingClientRect();
     renderMenu(MENUS[button.dataset.menu], { left: rect.right, top: rect.top });
   });
@@ -1159,14 +1257,77 @@ document.querySelector("#cmdExit")?.addEventListener("click", async () => {
   }
 });
 
-document.addEventListener("keydown", (e) => {
-  const modal = document.querySelector("#license-modal");
-  if (!modal || modal.hidden) return;
-  if (e.key === "Escape") {
-    closeLicenseModal();
-  } else if (e.key === "F1") {
+// Universal Top Close Button & Data-Close Delegator
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest(".window-close-btn-top, [data-close-target]");
+  if (btn && btn.dataset && btn.dataset.closeTarget) {
     e.preventDefault();
-    window.open("/help/License.html", "_blank");
+    const target = document.querySelector(btn.dataset.closeTarget);
+    if (target) {
+      target.click();
+    }
+  }
+});
+
+// Universal Escape Key Handler
+document.addEventListener("keydown", (e) => {
+  if (e.key === "F1") {
+    const licModal = document.querySelector("#license-modal");
+    if (licModal && !licModal.hidden) {
+      e.preventDefault();
+      window.open("/help/License.html", "_blank");
+      return;
+    }
+  }
+
+  if (e.key === "Escape") {
+    // Safeguard: do not close screen if active element is a select dropdown
+    if (document.activeElement && document.activeElement.tagName === "SELECT") return;
+
+    // 1. License modal
+    const licModal = document.querySelector("#license-modal");
+    if (licModal && !licModal.hidden && licModal.style.display !== "none") {
+      closeLicenseModal();
+      return;
+    }
+
+    // 2. User Guide window
+    const guideWin = document.querySelector("#user-guide-window");
+    if (guideWin && !guideWin.hidden && guideWin.style.display !== "none") {
+      const guideClose = document.querySelector("#guide-btn-close");
+      if (guideClose) { guideClose.click(); return; }
+    }
+
+    // 3. Open modal dialogs / ask boxes (topmost first)
+    const openModals = Array.from(document.querySelectorAll(".modal:not([hidden]), .ask:not([hidden]), [role='dialog']:not([hidden]), div[id$='-modal']:not([hidden])"))
+      .filter(m => m.style.display !== "none" && !m.hidden && m.offsetParent !== null && m.id !== "main-window" && m.id !== "login-window");
+
+    if (openModals.length > 0) {
+      const topModal = openModals[openModals.length - 1];
+      const closeBtn = topModal.querySelector(".window-close-btn-top, [data-close-target], .invmfg-close-btn, button[id*='cancel'], button[id*='close'], button[id*='btn-x'], .status-close-x");
+      if (closeBtn) {
+        closeBtn.click();
+        return;
+      }
+    }
+
+    // 4. Open operational module screens
+    const openSections = Array.from(document.querySelectorAll(".workspace > section:not([hidden]), #main > section:not([hidden])"))
+      .filter(s => s.id !== "main-window" && s.id !== "login-window" && !s.hidden && s.style.display !== "none" && s.offsetParent !== null);
+
+    if (openSections.length > 0) {
+      const activeSec = openSections[openSections.length - 1];
+      const topClose = activeSec.querySelector(".window-close-btn-top, [data-close-target], .invmfg-close-btn");
+      if (topClose) {
+        topClose.click();
+        return;
+      }
+      const bottomClose = activeSec.querySelector("button[id*='close']");
+      if (bottomClose) {
+        bottomClose.click();
+        return;
+      }
+    }
   }
 });
 

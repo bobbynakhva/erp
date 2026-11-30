@@ -1,6 +1,7 @@
 # Dependencies
 node_modules/
 smart-erp/node_modules/
+/generated-artifacts/
 
 # Logs
 *.log
@@ -10,9 +11,19 @@ yarn-error.log*
 
 # Backups and temporary files
 tests_backup.zip
+backups/
 *.tmp
 *.bak
 
 # OS generated files
 .DS_Store
 Thumbs.db
+brag-output/
+
+# Environment and Secret Configurations
+portal-tambahq/config.php
+.env
+.env.*
+*.local
+.neon
+

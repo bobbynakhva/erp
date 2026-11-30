@@ -185,15 +185,16 @@
 
     try {
       const data = await apiGet(`/api/subcon-dc-out/supplier-pos?suppId=${suppId}`);
-      if (data.ok && Array.isArray(data.orders)) {
+      const orders = Array.isArray(data.orders) ? data.orders : (Array.isArray(data.pos) ? data.pos : []);
+      if (data.ok && orders.length > 0) {
         dom.poNo.innerHTML = '<option value="">-- Select Work Order --</option>' +
-          data.orders.map(o => `<option value="${escapeHtml(o.poNo)}" data-date="${o.poDate || ''}" data-open="${o.isOpen ? '1' : '0'}">${escapeHtml(o.poNo)} (${o.poDate ? o.poDate.slice(0, 10) : ''})</option>`).join("");
+          orders.map(o => `<option value="${escapeHtml(o.poNo)}" data-date="${o.poDate || ''}" data-open="${(o.isOpen || o.isOpenPO) ? '1' : '0'}">${escapeHtml(o.poNo)} (${o.poDate ? o.poDate.slice(0, 10) : ''})</option>`).join("");
         if (selectedPoToSet) {
           dom.poNo.value = selectedPoToSet;
           const opt = dom.poNo.options[dom.poNo.selectedIndex];
           if (opt) {
             dom.poDate.value = opt.getAttribute("data-date") || "";
-            dom.lblOpenPo.textContent = opt.getAttribute("data-open") === "1" ? "OPEN WORK ORDER" : "";
+            dom.lblOpenPo.textContent = (opt.getAttribute("data-open") === "1" || opt.getAttribute("data-open") === "true") ? "OPEN WORK ORDER" : "";
           }
         }
       }
@@ -218,20 +219,24 @@
 
     if (mode === "new") {
       try {
-        const data = await apiGet(`/api/subcon-dc-out/po-lines?poNo=${encodeURIComponent(poNo)}&suppId=${suppId}`);
+        const storeId = Number(dom.store.value || 0);
+        const data = await apiGet(`/api/subcon-dc-out/po-lines?poNo=${encodeURIComponent(poNo)}&suppId=${suppId}&storeId=${storeId}`);
         if (data.ok && Array.isArray(data.lines) && data.lines.length > 0) {
-          lines = data.lines.map((l, idx) => ({
-            slNo: idx + 1,
-            itemIdOut: l.itemId,
-            itemCodeOut: l.itemCode,
-            qtyOut: Number(l.qtyToReci || l.qty || 0),
-            itemIdIn: l.itemId,
-            itemCodeIn: l.itemCode,
-            qtyIn: Number(l.qtyToReci || l.qty || 0),
-            balQtyIn: Number(l.qtyToReci || l.qty || 0),
-            dcRowRem: l.dcRowRem || "",
-            stkQty: Number(l.stkQty || 0)
-          }));
+          lines = data.lines.map((l, idx) => {
+            const avail = l.stkQty != null && Number(l.stkQty) > 0 ? Number(l.stkQty) : getStockOnHand(storeId, l.itemId);
+            return {
+              slNo: idx + 1,
+              itemIdOut: l.itemId,
+              itemCodeOut: l.itemCode,
+              qtyOut: Number(l.qtyToReci || l.qty || 0),
+              itemIdIn: l.itemId,
+              itemCodeIn: l.itemCode,
+              qtyIn: Number(l.qtyToReci || l.qty || 0),
+              balQtyIn: Number(l.qtyToReci || l.qty || 0),
+              dcRowRem: l.dcRowRem || "",
+              stkQty: avail
+            };
+          });
           renderLines();
         }
       } catch (e) {
@@ -304,7 +309,7 @@
           <span class="line-stk-qty" data-idx="${idx}">${fmt2(l.stkQty)}</span>
         </td>
         <td style="border: 1px solid #c0c0c0; padding: 2px; text-align: right;">
-          <span>${fmt4(l.balQtyIn != null ? l.balQtyIn : l.qtyIn)}</span>
+          <span class="line-bal-in" data-idx="${idx}">${fmt4(l.balQtyIn != null ? l.balQtyIn : l.qtyIn)}</span>
         </td>
         <td style="border: 1px solid #c0c0c0; padding: 2px; text-align: center;">
           ${isEditable ? 
@@ -338,7 +343,17 @@
       dom.tbody.querySelectorAll(".line-qty-out").forEach(inp => {
         inp.addEventListener("input", (e) => {
           const idx = Number(e.target.getAttribute("data-idx"));
-          lines[idx].qtyOut = Number(e.target.value || 0);
+          const val = Number(e.target.value || 0);
+          lines[idx].qtyOut = val;
+          // If qtyIn is unset or 0, auto-sync qtyIn with qtyOut to avoid incomplete row error
+          if (!lines[idx].qtyIn || lines[idx].qtyIn === 0) {
+            lines[idx].qtyIn = val;
+            lines[idx].balQtyIn = val;
+            const inInp = dom.tbody.querySelector(`.line-qty-in[data-idx="${idx}"]`);
+            if (inInp) inInp.value = val;
+            const balSpan = dom.tbody.querySelector(`.line-bal-in[data-idx="${idx}"]`);
+            if (balSpan) balSpan.textContent = fmt4(val);
+          }
         });
       });
 
@@ -357,10 +372,11 @@
       dom.tbody.querySelectorAll(".line-qty-in").forEach(inp => {
         inp.addEventListener("input", (e) => {
           const idx = Number(e.target.getAttribute("data-idx"));
-          lines[idx].qtyIn = Number(e.target.value || 0);
-          if (lines[idx].balQtyIn == null) {
-            lines[idx].balQtyIn = lines[idx].qtyIn;
-          }
+          const val = Number(e.target.value || 0);
+          lines[idx].qtyIn = val;
+          lines[idx].balQtyIn = val;
+          const balSpan = dom.tbody.querySelector(`.line-bal-in[data-idx="${idx}"]`);
+          if (balSpan) balSpan.textContent = fmt4(val);
         });
       });
 
@@ -620,14 +636,30 @@
     const transTo = dom.transTo.value.trim();
     const dcRem = dom.dcRem.value.trim();
 
+    // Validate completeness of rows before proceeding
+    if (!lines || lines.length === 0) {
+      alert("Please enter the item details by adding at least one row.");
+      return;
+    }
+    const firstRow = lines[0];
+    if (!firstRow.itemCodeOut || Number(firstRow.qtyOut || 0) <= 0) {
+      alert("Please enter valid 'ITEM CODE - OUT' and 'QTY - OUT' for Row 1.");
+      return;
+    }
+    if (!firstRow.itemCodeIn || Number(firstRow.qtyIn || 0) <= 0) {
+      alert("Please enter valid 'ITEM CODE - IN' and 'QTY - IN' (Expected Return Quantity) for Row 1.\n\nSub-Contract Outward DCs require specifying the quantity expected back from the job worker.");
+      return;
+    }
+
     // Check for stock shortages in selected store and prompt warning
     const shortages = [];
     lines.forEach((l, idx) => {
       const sl = idx + 1;
       const qtyOut = Number(l.qtyOut || 0);
-      const stkQty = Number(l.stkQty || 0);
-      if (qtyOut > 0 && qtyOut > stkQty) {
-        shortages.push(`• SlNo ${sl} [${l.itemCodeOut || 'Item'}]: Sending ${qtyOut}, Stock in Store = ${stkQty.toFixed(2)} (Deficit: ${(qtyOut - stkQty).toFixed(2)})`);
+      const currentStk = l.itemIdOut ? getStockOnHand(storeId, l.itemIdOut) : Number(l.stkQty || 0);
+      l.stkQty = currentStk;
+      if (qtyOut > 0 && qtyOut > currentStk) {
+        shortages.push(`• SlNo ${sl} [${l.itemCodeOut || 'Item'}]: Sending ${qtyOut}, Stock in Store = ${currentStk.toFixed(2)} (Deficit: ${(qtyOut - currentStk).toFixed(2)})`);
       }
     });
 

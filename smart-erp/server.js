@@ -21,6 +21,58 @@ const {
   formatGstDate
 } = require("./tax-engine");
 const { traceBackward, traceForward } = require("./traceability-engine");
+const {
+  getTravelers,
+  getTravelerById,
+  getNextTravelerNo,
+  createTraveler,
+  updateStageProgress,
+  renderTravelerPrintHtml
+} = require("./traveler-engine");
+const {
+  ALLOY_PRESETS,
+  getSpectroList,
+  getSpectroByHeatNo,
+  saveSpectroAnalysis,
+  renderMtcPrintHtml
+} = require("./spectro-engine");
+const {
+  getPackingConsignmentList,
+  getPackingConsignmentById,
+  getItemAPW,
+  savePackingConsignment,
+  deletePackingConsignment,
+  renderCartonLabelHtml,
+  renderMasterPackingListHtml
+} = require("./packing-engine");
+const {
+  THREAD_PRESETS,
+  getThreadPresets,
+  calculateWearLife,
+  calculateCalibrationDue,
+  getGaugeList,
+  getGaugeById,
+  saveGauge,
+  logCalibration,
+  issueReturnGauge,
+  incrementGaugeCycles,
+  deleteGauge,
+  generateGaugeStickerHtml,
+  generateMasterGaugeScheduleHtml
+} = require("./gauge-engine");
+const {
+  getRecipeList,
+  getRecipeById,
+  saveRecipe,
+  deleteRecipe,
+  TOOLING_PRESETS,
+  generateSetupSheetHtml
+} = require("./setup-recipe-engine");
+const {
+  saveDrawing,
+  getDrawingById,
+  deleteDrawingIfUnreferenced
+} = require("./drawing-engine");
 const { calculateStockValuation } = require("./valuation-engine");
 const {
   generateInvoicePdf,
@@ -70,6 +122,24 @@ const {
 
 const PORT = Number(process.env.PORT || 3000);
 const PUBLIC_DIR = path.join(__dirname, "public");
+const { resolvePublicPage } = require("./public-entry");
+const { publicSeoResponse } = require("./public-seo");
+const { initOnboarding, createOnboarding } = require("./onboarding-engine");
+const handleOnboarding = createOnboarding({ pool, openSession, loadRights, readBody, sendJson });
+const { initPlatform } = require("./platform/schema");
+const { createPlatformController } = require("./platform/controller");
+const { CustomerDeployment } = require("./platform/customer-deployment");
+const { isPasswordHash, verifyPassword, hashPassword, PlatformError } = require("./platform/security");
+const ERP_MODE = process.env.ERP_MODE || "platform";
+if (!["platform", "customer", "standalone", "sandbox"].includes(ERP_MODE)) throw new Error("ERP_MODE must be platform, customer, standalone, or sandbox.");
+const customerDeployment = (ERP_MODE === "customer" && process.env.ERP_CONTROL_URL) ? new CustomerDeployment({
+  pool, controlUrl: process.env.ERP_CONTROL_URL, companyId: process.env.ERP_COMPANY_ID,
+  deploymentKey: process.env.ERP_DEPLOYMENT_KEY, deploymentUrl: process.env.ERP_PUBLIC_URL
+}) : null;
+const handlePlatform = ERP_MODE === "platform" ? createPlatformController({
+  pool, readBody, sendJson, bootstrapKey: process.env.PLATFORM_OWNER_BOOTSTRAP_KEY || "",
+  publicUrl: process.env.PLATFORM_PUBLIC_URL || "", secureCookies: true
+}) : null;
 
 function comparisonYear(now) {
   const month = now.getMonth() + 1;
@@ -121,9 +191,143 @@ function clearSessionCookie(res) {
   res.setHeader("Set-Cookie", "smart_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
 }
 
+function parseDateOrNull(val) {
+  if (!val) return null;
+  const s = String(val).trim();
+  if (!s) return null;
+
+  // Match ISO YYYY-MM-DD
+  const isoMatch = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (isoMatch) {
+    const y = isoMatch[1];
+    const m = isoMatch[2].padStart(2, "0");
+    const d = isoMatch[3].padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+
+  // Match DD-MM-YYYY or DD/MM/YYYY
+  const dmyMatch = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
+  if (dmyMatch) {
+    const d = dmyMatch[1].padStart(2, "0");
+    const m = dmyMatch[2].padStart(2, "0");
+    const y = dmyMatch[3];
+    return `${y}-${m}-${d}`;
+  }
+
+  const dt = new Date(s);
+  if (!isNaN(dt.getTime())) {
+    return dt.toISOString().slice(0, 10);
+  }
+  return null;
+}
+
+function parseTimestampOrNow(val) {
+  if (!val) return new Date().toISOString();
+  const s = String(val).trim();
+  if (!s) return new Date().toISOString();
+
+  // Match DD/MM/YYYY or DD-MM-YYYY with optional time and AM/PM
+  const dmyMatch = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})(?:\s+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?\s*(am|pm)?)?/i);
+  if (dmyMatch) {
+    const day = parseInt(dmyMatch[1], 10);
+    const month = parseInt(dmyMatch[2], 10) - 1;
+    const year = parseInt(dmyMatch[3], 10);
+    let hours = dmyMatch[4] ? parseInt(dmyMatch[4], 10) : 0;
+    const minutes = dmyMatch[5] ? parseInt(dmyMatch[5], 10) : 0;
+    const seconds = dmyMatch[6] ? parseInt(dmyMatch[6], 10) : 0;
+    const meridiem = dmyMatch[7] ? dmyMatch[7].toLowerCase() : null;
+
+    if (meridiem === "pm" && hours < 12) hours += 12;
+    if (meridiem === "am" && hours === 12) hours = 0;
+
+    const dt = new Date(year, month, day, hours, minutes, seconds);
+    if (!isNaN(dt.getTime())) {
+      const yyyy = dt.getFullYear();
+      const mm = String(dt.getMonth() + 1).padStart(2, "0");
+      const dd = String(dt.getDate()).padStart(2, "0");
+      const hh = String(dt.getHours()).padStart(2, "0");
+      const min = String(dt.getMinutes()).padStart(2, "0");
+      const ss = String(dt.getSeconds()).padStart(2, "0");
+      return `${yyyy}-${mm}-${dd} ${hh}:${min}:${ss}`;
+    }
+  }
+
+  // Match YYYY-MM-DD or YYYY-MM-DDTHH:mm:ss
+  const isoMatch = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/);
+  if (isoMatch) {
+    const year = parseInt(isoMatch[1], 10);
+    const month = parseInt(isoMatch[2], 10) - 1;
+    const day = parseInt(isoMatch[3], 10);
+    const hours = isoMatch[4] ? parseInt(isoMatch[4], 10) : 0;
+    const minutes = isoMatch[5] ? parseInt(isoMatch[5], 10) : 0;
+    const seconds = isoMatch[6] ? parseInt(isoMatch[6], 10) : 0;
+    const dt = new Date(year, month, day, hours, minutes, seconds);
+    if (!isNaN(dt.getTime())) {
+      const yyyy = dt.getFullYear();
+      const mm = String(dt.getMonth() + 1).padStart(2, "0");
+      const dd = String(dt.getDate()).padStart(2, "0");
+      const hh = String(dt.getHours()).padStart(2, "0");
+      const min = String(dt.getMinutes()).padStart(2, "0");
+      const ss = String(dt.getSeconds()).padStart(2, "0");
+      return `${yyyy}-${mm}-${dd} ${hh}:${min}:${ss}`;
+    }
+  }
+
+  const dt = new Date(s);
+  if (!isNaN(dt.getTime())) {
+    return dt.toISOString();
+  }
+  return new Date().toISOString();
+}
+
 async function factoryId() {
   const result = await pool.query("SELECT id FROM factories ORDER BY id LIMIT 1");
   return result.rows[0].id;
+}
+
+// In-memory sliding window rate limiter for brute-force protection
+const loginAttemptsMap = new Map();
+
+function checkLoginRateLimit(ip, username) {
+  const now = Date.now();
+  const maxAttempts = 5;
+  const keys = [`ip:${ip}`, `user:${String(username || "").toLowerCase().trim()}`];
+
+  if (loginAttemptsMap.size > 2000) {
+    for (const [k, v] of loginAttemptsMap.entries()) {
+      if (v.resetAt < now) loginAttemptsMap.delete(k);
+    }
+  }
+
+  for (const key of keys) {
+    const record = loginAttemptsMap.get(key);
+    if (record && record.resetAt > now) {
+      if (record.count >= maxAttempts) {
+        const remainingMinutes = Math.ceil((record.resetAt - now) / 60000);
+        return { limited: true, remainingMinutes };
+      }
+    }
+  }
+  return { limited: false };
+}
+
+function recordLoginFailure(ip, username) {
+  const now = Date.now();
+  const windowMs = 15 * 60 * 1000;
+  const keys = [`ip:${ip}`, `user:${String(username || "").toLowerCase().trim()}`];
+  for (const key of keys) {
+    const record = loginAttemptsMap.get(key);
+    if (!record || record.resetAt < now) {
+      loginAttemptsMap.set(key, { count: 1, resetAt: now + windowMs });
+    } else {
+      record.count += 1;
+    }
+  }
+}
+
+function clearLoginFailures(ip, username) {
+  loginAttemptsMap.delete(`ip:${ip}`);
+  loginAttemptsMap.delete(`user:${String(username || "").toLowerCase().trim()}`);
 }
 
 async function handleLogin(req, res) {
@@ -132,6 +336,14 @@ async function handleLogin(req, res) {
   const password = String(body.password ?? "");
   const selected = String(body.yearLabel ?? "");
   const confirmPreviousYear = body.confirmPreviousYear === true;
+
+  const clientIp = req.socket ? req.socket.remoteAddress : "127.0.0.1";
+  const rateLimitStatus = checkLoginRateLimit(clientIp, username);
+  if (rateLimitStatus.limited) {
+    return sendJson(res, 429, {
+      error: `Too many failed login attempts. Please try again in ${rateLimitStatus.remainingMinutes} minute(s).`
+    });
+  }
 
   const fid = await factoryId();
   const years = await pool.query(
@@ -159,9 +371,11 @@ async function handleLogin(req, res) {
     [fid, selected, username]
   );
   const row = user.rows[0];
-  const stored = encrypDecryp(password);
-  const isMatch = Boolean(row) && row.password_stored === stored;
+  const isMatch = Boolean(row) && (isPasswordHash(row.password_stored)
+    ? await verifyPassword(password, row.password_stored)
+    : row.password_stored === encrypDecryp(password));
   if (!row || !isMatch) {
+    recordLoginFailure(clientIp, username);
     await recordAuditLog(pool, {
       factoryId: fid,
       yearLabel: selected,
@@ -175,6 +389,8 @@ async function handleLogin(req, res) {
     });
     return sendJson(res, 401, { error: " Invalid Password ..." });
   }
+
+  clearLoginFailures(clientIp, username);
 
   const id = crypto.randomBytes(24).toString("hex");
   await pool.query(
@@ -421,7 +637,7 @@ function userView(row) {
   return {
     userCode: row.user_code,
     username: row.username,
-    password: encrypDecryp(row.password_stored)
+    password: ""
   };
 }
 
@@ -475,10 +691,10 @@ async function handleUsersSave(req, res) {
   if (username === "") {
     return sendJson(res, 200, { ok: false, focus: "name", message: "Please Enter the user Name....." });
   }
-  if (password === "") {
+  if (mode === "new" && password === "") {
     return sendJson(res, 200, { ok: false, focus: "password", message: "Please Enter the Password....." });
   }
-  if (password !== confirm) {
+  if (password !== "" && password !== confirm) {
     return sendJson(res, 200, {
       ok: false,
       focus: "password",
@@ -503,8 +719,13 @@ async function handleUsersSave(req, res) {
     });
   }
 
-  const stored = encrypDecryp(password);
   if (mode === "new") {
+    let stored;
+    try {
+      stored = await hashPassword(password);
+    } catch (error) {
+      return sendJson(res, 200, { ok: false, focus: "password", message: error.message });
+    }
     await pool.query(
       `INSERT INTO users (factory_id, username, password_stored, year_label, user_code)
        VALUES ($1, $2, $3, $4, $5)`,
@@ -518,12 +739,28 @@ async function handleUsersSave(req, res) {
     return sendJson(res, 200, { ok: true, title: session.factory_name, message: "Records Saved!" });
   }
 
-  const updated = await pool.query(
-    `UPDATE users SET username = $1, password_stored = $2
-     WHERE factory_id = $3 AND year_label = $4 AND user_code = $5`,
-    [username, stored, session.factory_id, session.year_label, userCode]
-  );
-  if (updated.rowCount === 0) return sendJson(res, 200, { ok: false });
+  // Edit mode: if password provided, hash and update; if empty, leave existing password intact
+  if (password !== "") {
+    let stored;
+    try {
+      stored = await hashPassword(password);
+    } catch (error) {
+      return sendJson(res, 200, { ok: false, focus: "password", message: error.message });
+    }
+    const updated = await pool.query(
+      `UPDATE users SET username = $1, password_stored = $2
+       WHERE factory_id = $3 AND year_label = $4 AND user_code = $5`,
+      [username, stored, session.factory_id, session.year_label, userCode]
+    );
+    if (updated.rowCount === 0) return sendJson(res, 200, { ok: false });
+  } else {
+    const updated = await pool.query(
+      `UPDATE users SET username = $1
+       WHERE factory_id = $2 AND year_label = $3 AND user_code = $4`,
+      [username, session.factory_id, session.year_label, userCode]
+    );
+    if (updated.rowCount === 0) return sendJson(res, 200, { ok: false });
+  }
   return sendJson(res, 200, { ok: true, title: session.factory_name, message: "Records Modified!" });
 }
 
@@ -614,6 +851,10 @@ async function handleUserRightsSave(req, res) {
   const body = await readBody(req);
   const userCode = Number(body.userCode);
   if (!Number.isInteger(userCode) || userCode === 1) return sendJson(res, 200, { ok: false });
+  // Privilege Escalation Defense: Users cannot modify their own permissions
+  if (userCode === session.user_code) {
+    return sendJson(res, 403, { ok: false, error: "Users cannot alter their own permission rights." });
+  }
   const own = await loadRights(session);
   if (!own || !(rightsByte(own.mnuUserRight) > 3)) return sendJson(res, 403, { ok: false });
   const header = await pool.query(
@@ -1759,122 +2000,297 @@ async function handleGstGenerateJson(req, res) {
   }
 }
 
-async function handleDashboardSummary(req, res) {
-  const session = await openSession(req);
-  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+async function handleDashboardSummary(req, res, url) {
+  try {
+    const session = await openSession(req);
+    if (!session) return sendJson(res, 401, { error: "Sign in first." });
 
-  // 1. Company / Factory info
-  const facRes = await pool.query("SELECT id, name, gstin, state_name FROM factories WHERE id = $1", [session.factory_id]);
-  const miscRes = await pool.query("SELECT print_head FROM misc WHERE factory_id = $1 AND year_label = $2", [session.factory_id, session.year_label]);
+  const factoryId = session.factory_id;
+  const yearLabel = session.year_label;
+
+  // 1. Role determination & access control
+  const userRoleKey = String(session.role_key || session.roleKey || "PLANT_MANAGER").toUpperCase();
+  const isExecutive = userRoleKey === "OWNER" || userRoleKey === "PLANT_MANAGER";
+
+  const requestedRole = url ? String(url.searchParams.get("role") || "").toUpperCase() : "";
+  const activeRole = (isExecutive && requestedRole) ? requestedRole : (userRoleKey || "PLANT_MANAGER");
+
+  // 2. Date Filtering (optional)
+  const fromDate = url ? url.searchParams.get("from") : null;
+  const toDate = url ? url.searchParams.get("to") : null;
+  const hasDates = Boolean(fromDate && toDate);
+
+  // 3. Company & Factory metadata
+  const facRes = await pool.query("SELECT id, name, gstin, state_name FROM factories WHERE id = $1", [factoryId]);
+  const miscRes = await pool.query("SELECT print_head FROM misc WHERE factory_id = $1 AND year_label = $2", [factoryId, yearLabel]);
   const factory = facRes.rows[0] || {};
   const compName = (miscRes.rows[0] && miscRes.rows[0].print_head) ? miscRes.rows[0].print_head.trim() : (factory.name || "Company");
 
-  // 2. Sales Mfg Totals
-  const salesMfgRes = await pool.query(
-    `SELECT COUNT(*) AS count, COALESCE(SUM(totval), 0) AS total, COALESCE(SUM(taxable_amt), 0) AS taxable
-     FROM dcinv
-     WHERE factory_id = $1 AND year_label = $2 AND invno IS NOT NULL AND TRIM(invno) <> ''`,
-    [session.factory_id, session.year_label]
-  );
+  // Allowed roles for executive switcher
+  const allowedRoles = isExecutive ? [
+    { key: "OWNER", name: "💎 Business Owner", badge: "💎 Owner" },
+    { key: "PLANT_MANAGER", name: "👑 Plant Manager", badge: "👑 Plant Manager" },
+    { key: "ACCOUNTS_BILLING", name: "💼 Accounts & Billing", badge: "💼 Accounts" },
+    { key: "STORE_KEEPER", name: "📦 Store & Warehouse", badge: "📦 Store" },
+    { key: "PRODUCTION_SUPERVISOR", name: "⚙️ Production Shop-Floor", badge: "⚙️ Production" },
+    { key: "QA_INSPECTOR", name: "🔬 Quality Assurance", badge: "🔬 QA" },
+    { key: "HR_PAYROLL", name: "👥 HR & Payroll", badge: "👥 HR" }
+  ] : [];
+
+  // 4. Sales Mfg Totals (with optional date filter)
+  const salesMfgQuery = hasDates
+    ? `SELECT COUNT(*) AS count, COALESCE(SUM(totval), 0) AS total, COALESCE(SUM(taxable_amt), 0) AS taxable
+       FROM dcinv WHERE factory_id = $1 AND year_label = $2 AND invno IS NOT NULL AND TRIM(invno) <> ''
+       AND invdate >= $3::timestamp AND invdate <= $4::timestamp`
+    : `SELECT COUNT(*) AS count, COALESCE(SUM(totval), 0) AS total, COALESCE(SUM(taxable_amt), 0) AS taxable
+       FROM dcinv WHERE factory_id = $1 AND year_label = $2 AND invno IS NOT NULL AND TRIM(invno) <> ''`;
+  const salesMfgParams = hasDates ? [factoryId, yearLabel, fromDate + " 00:00:00", toDate + " 23:59:59"] : [factoryId, yearLabel];
+  const salesMfgRes = await pool.query(salesMfgQuery, salesMfgParams);
   const salesMfg = salesMfgRes.rows[0] || {};
 
-  // 3. Sales Labour Totals
-  const salesLabRes = await pool.query(
-    `SELECT COUNT(*) AS count, COALESCE(SUM(totval), 0) AS total, COALESCE(SUM(taxable_amt), 0) AS taxable
-     FROM dcoutgoinginv
-     WHERE factory_id = $1 AND year_label = $2 AND invno IS NOT NULL AND TRIM(invno) <> ''`,
-    [session.factory_id, session.year_label]
-  );
+  // 5. Sales Labour Totals (with optional date filter)
+  const salesLabQuery = hasDates
+    ? `SELECT COUNT(*) AS count, COALESCE(SUM(totval), 0) AS total, COALESCE(SUM(taxable_amt), 0) AS taxable
+       FROM dcoutgoinginv WHERE factory_id = $1 AND year_label = $2 AND invno IS NOT NULL AND TRIM(invno) <> ''
+       AND invdate >= $3::timestamp AND invdate <= $4::timestamp`
+    : `SELECT COUNT(*) AS count, COALESCE(SUM(totval), 0) AS total, COALESCE(SUM(taxable_amt), 0) AS taxable
+       FROM dcoutgoinginv WHERE factory_id = $1 AND year_label = $2 AND invno IS NOT NULL AND TRIM(invno) <> ''`;
+  const salesLabParams = hasDates ? [factoryId, yearLabel, fromDate + " 00:00:00", toDate + " 23:59:59"] : [factoryId, yearLabel];
+  const salesLabRes = await pool.query(salesLabQuery, salesLabParams);
   const salesLab = salesLabRes.rows[0] || {};
 
-  // 4. Purchases Totals
-  const purchRes = await pool.query(
-    `SELECT COUNT(*) AS count, COALESCE(SUM(totval), 0) AS total, COALESCE(SUM(taxable_amt), 0) AS taxable
-     FROM purchase
-     WHERE factory_id = $1 AND year_label = $2 AND invno IS NOT NULL AND TRIM(invno) <> ''`,
-    [session.factory_id, session.year_label]
-  );
+  // 6. Purchases Totals (with optional date filter)
+  const purchQuery = hasDates
+    ? `SELECT COUNT(*) AS count, COALESCE(SUM(totval), 0) AS total, COALESCE(SUM(taxable_amt), 0) AS taxable
+       FROM purchase WHERE factory_id = $1 AND year_label = $2 AND invno IS NOT NULL AND TRIM(invno) <> ''
+       AND invdate >= $3::timestamp AND invdate <= $4::timestamp`
+    : `SELECT COUNT(*) AS count, COALESCE(SUM(totval), 0) AS total, COALESCE(SUM(taxable_amt), 0) AS taxable
+       FROM purchase WHERE factory_id = $1 AND year_label = $2 AND invno IS NOT NULL AND TRIM(invno) <> ''`;
+  const purchParams = hasDates ? [factoryId, yearLabel, fromDate + " 00:00:00", toDate + " 23:59:59"] : [factoryId, yearLabel];
+  const purchRes = await pool.query(purchQuery, purchParams);
   const purch = purchRes.rows[0] || {};
 
-  // 5. Un-invoiced Outward Mfg DCs (top 8)
-  const uninvMfgRes = await pool.query(
-    `SELECT d.dcinvid AS ref_id, d.dcno, d.dcdate, COALESCE(d.totqty, 0) AS totqty, COALESCE(d.totval, 0) AS totval,
-            COALESCE(c.cust_name, 'Customer') AS cust_name, 'mfg' AS type,
-            COALESCE((SELECT STRING_AGG(DISTINCT TRIM(sub.name), ', ') FROM dcinvsub sub WHERE sub.factory_id = d.factory_id AND sub.year_label = d.year_label AND sub.dcinvid = d.dcinvid), 'Manufacturing Goods') AS item_summary
-     FROM dcinv d
-     LEFT JOIN customer c ON c.factory_id = d.factory_id AND c.cust_id = d.custid
-     WHERE d.factory_id = $1 AND d.year_label = $2 AND (d.invno IS NULL OR TRIM(d.invno) = '')
-     ORDER BY d.dcdate DESC, d.dcinvid DESC
-     LIMIT 8`,
-    [session.factory_id, session.year_label]
-  );
+  // 7. Un-invoiced Outward Mfg DCs (top 8)
+  const uninvMfgQuery = hasDates
+    ? `SELECT d.dcinvid AS ref_id, d.dcno, d.dcdate, COALESCE(d.totqty, 0) AS totqty, COALESCE(d.totval, 0) AS totval,
+              COALESCE(c.cust_name, 'Customer') AS cust_name, 'mfg' AS type,
+              COALESCE((SELECT STRING_AGG(DISTINCT TRIM(sub.name), ', ') FROM dcinvsub sub WHERE sub.factory_id = d.factory_id AND sub.year_label = d.year_label AND sub.dcinvid = d.dcinvid), 'Manufacturing Goods') AS item_summary
+       FROM dcinv d
+       LEFT JOIN customer c ON c.factory_id = d.factory_id AND c.cust_id = d.custid
+       WHERE d.factory_id = $1 AND d.year_label = $2 AND (d.invno IS NULL OR TRIM(d.invno) = '')
+       AND d.dcdate >= $3::date AND d.dcdate <= $4::date
+       ORDER BY d.dcdate DESC, d.dcinvid DESC LIMIT 8`
+    : `SELECT d.dcinvid AS ref_id, d.dcno, d.dcdate, COALESCE(d.totqty, 0) AS totqty, COALESCE(d.totval, 0) AS totval,
+              COALESCE(c.cust_name, 'Customer') AS cust_name, 'mfg' AS type,
+              COALESCE((SELECT STRING_AGG(DISTINCT TRIM(sub.name), ', ') FROM dcinvsub sub WHERE sub.factory_id = d.factory_id AND sub.year_label = d.year_label AND sub.dcinvid = d.dcinvid), 'Manufacturing Goods') AS item_summary
+       FROM dcinv d
+       LEFT JOIN customer c ON c.factory_id = d.factory_id AND c.cust_id = d.custid
+       WHERE d.factory_id = $1 AND d.year_label = $2 AND (d.invno IS NULL OR TRIM(d.invno) = '')
+       ORDER BY d.dcdate DESC, d.dcinvid DESC LIMIT 8`;
+  const uninvMfgParams = hasDates ? [factoryId, yearLabel, fromDate, toDate] : [factoryId, yearLabel];
+  const uninvMfgRes = await pool.query(uninvMfgQuery, uninvMfgParams);
 
-  // 6. Un-invoiced Outward Labour DCs (top 8)
-  const uninvLabRes = await pool.query(
-    `SELECT d.id AS ref_id, d.dcno, d.dcdate, COALESCE(d.totqty, 0) AS totqty, COALESCE(d.totval, 0) AS totval,
-            COALESCE(c.cust_name, 'Customer') AS cust_name, 'labour' AS type,
-            COALESCE((SELECT STRING_AGG(DISTINCT TRIM(sub.name), ', ') FROM dcoutgoingsubinv sub WHERE sub.factory_id = d.factory_id AND sub.year_label = d.year_label AND sub.dcid = d.id), 'Job Work Items') AS item_summary
-     FROM dcoutgoinginv d
-     LEFT JOIN customer c ON c.factory_id = d.factory_id AND c.cust_id = d.custid
-     WHERE d.factory_id = $1 AND d.year_label = $2 AND (d.invno IS NULL OR TRIM(d.invno) = '')
-     ORDER BY d.dcdate DESC, d.id DESC
-     LIMIT 8`,
-    [session.factory_id, session.year_label]
-  );
+  // 8. Un-invoiced Outward Labour DCs (top 8)
+  const uninvLabQuery = hasDates
+    ? `SELECT d.id AS ref_id, d.dcno, d.dcdate, COALESCE(d.totqty, 0) AS totqty, COALESCE(d.totval, 0) AS totval,
+              COALESCE(c.cust_name, 'Customer') AS cust_name, 'labour' AS type,
+              COALESCE((SELECT STRING_AGG(DISTINCT TRIM(sub.name), ', ') FROM dcoutgoingsubinv sub WHERE sub.factory_id = d.factory_id AND sub.year_label = d.year_label AND sub.dcid = d.id), 'Job Work Items') AS item_summary
+       FROM dcoutgoinginv d
+       LEFT JOIN customer c ON c.factory_id = d.factory_id AND c.cust_id = d.custid
+       WHERE d.factory_id = $1 AND d.year_label = $2 AND (d.invno IS NULL OR TRIM(d.invno) = '')
+       AND d.dcdate >= $3::date AND d.dcdate <= $4::date
+       ORDER BY d.dcdate DESC, d.id DESC LIMIT 8`
+    : `SELECT d.id AS ref_id, d.dcno, d.dcdate, COALESCE(d.totqty, 0) AS totqty, COALESCE(d.totval, 0) AS totval,
+              COALESCE(c.cust_name, 'Customer') AS cust_name, 'labour' AS type,
+              COALESCE((SELECT STRING_AGG(DISTINCT TRIM(sub.name), ', ') FROM dcoutgoingsubinv sub WHERE sub.factory_id = d.factory_id AND sub.year_label = d.year_label AND sub.dcid = d.id), 'Job Work Items') AS item_summary
+       FROM dcoutgoinginv d
+       LEFT JOIN customer c ON c.factory_id = d.factory_id AND c.cust_id = d.custid
+       WHERE d.factory_id = $1 AND d.year_label = $2 AND (d.invno IS NULL OR TRIM(d.invno) = '')
+       ORDER BY d.dcdate DESC, d.id DESC LIMIT 8`;
+  const uninvLabParams = hasDates ? [factoryId, yearLabel, fromDate, toDate] : [factoryId, yearLabel];
+  const uninvLabRes = await pool.query(uninvLabQuery, uninvLabParams);
 
-  // Combined Uninvoiced DCs list
   const uninvoicedDcs = [...uninvMfgRes.rows, ...uninvLabRes.rows].sort((a, b) => new Date(b.dcdate) - new Date(a.dcdate)).slice(0, 8);
 
   // Uninvoiced totals
   const uninvMfgTotalRes = await pool.query(
     `SELECT COUNT(*) AS count, COALESCE(SUM(totval), 0) AS total
-     FROM dcinv
-     WHERE factory_id = $1 AND year_label = $2 AND (invno IS NULL OR TRIM(invno) = '')`,
-    [session.factory_id, session.year_label]
+     FROM dcinv WHERE factory_id = $1 AND year_label = $2 AND (invno IS NULL OR TRIM(invno) = '')`,
+    [factoryId, yearLabel]
   );
   const uninvLabTotalRes = await pool.query(
     `SELECT COUNT(*) AS count, COALESCE(SUM(totval), 0) AS total
-     FROM dcoutgoinginv
-     WHERE factory_id = $1 AND year_label = $2 AND (invno IS NULL OR TRIM(invno) = '')`,
-    [session.factory_id, session.year_label]
+     FROM dcoutgoinginv WHERE factory_id = $1 AND year_label = $2 AND (invno IS NULL OR TRIM(invno) = '')`,
+    [factoryId, yearLabel]
   );
   const totalPendingDcCount = Number(uninvMfgTotalRes.rows[0].count) + Number(uninvLabTotalRes.rows[0].count);
   const totalPendingDcVal = Number(uninvMfgTotalRes.rows[0].total) + Number(uninvLabTotalRes.rows[0].total);
 
-  // 7. Stock Watchlist (ROL)
+  // 9. Stock Watchlist (ROL) & Valuation
   const stockRes = await pool.query(
     `SELECT i.item_id, i.item_code, i.item_name, i.measure_unit,
             COALESCE(NULLIF(TRIM(i.rol), '')::numeric, 0) AS rol,
             COALESCE(SUM(s.bal_qty) FILTER (WHERE s.bal_qty > 0), 0) AS current_stock
      FROM item i
      LEFT JOIN store_add_sub s ON s.factory_id = i.factory_id AND s.year_label = i.year_label AND s.item_id = i.item_id
-     WHERE i.factory_id = $1 AND i.year_label = $2 AND COALESCE(NULLIF(TRIM(i.rol), '')::numeric, 0) > 0
+     WHERE i.factory_id = $1 AND i.year_label = $2
      GROUP BY i.item_id, i.item_code, i.item_name, i.measure_unit, i.rol
-     ORDER BY (COALESCE(SUM(s.bal_qty) FILTER (WHERE s.bal_qty > 0), 0) - COALESCE(NULLIF(TRIM(i.rol), '')::numeric, 0)) ASC
-     LIMIT 6`,
-    [session.factory_id, session.year_label]
+     ORDER BY (COALESCE(SUM(s.bal_qty) FILTER (WHERE s.bal_qty > 0), 0) - COALESCE(NULLIF(TRIM(i.rol), '')::numeric, 0)) ASC`,
+    [factoryId, yearLabel]
+  );
+  const criticalStockList = stockRes.rows.filter(r => Number(r.rol) > 0 && Number(r.current_stock) <= Number(r.rol));
+  const criticalStockCount = criticalStockList.length;
+
+  // 10. Recent Sales Invoices
+  const recentInvQuery = hasDates
+    ? `SELECT 'Mfg' AS type, d.invno, d.invdate, c.cust_name, d.totval, d.taxable_amt
+       FROM dcinv d LEFT JOIN customer c ON c.factory_id = d.factory_id AND c.cust_id = d.custid
+       WHERE d.factory_id = $1 AND d.year_label = $2 AND d.invno IS NOT NULL AND TRIM(d.invno) <> ''
+       AND d.invdate >= $3::timestamp AND d.invdate <= $4::timestamp
+       UNION ALL
+       SELECT 'Labour' AS type, d.invno, d.invdate, c.cust_name, d.totval, d.taxable_amt
+       FROM dcoutgoinginv d LEFT JOIN customer c ON c.factory_id = d.factory_id AND c.cust_id = d.custid
+       WHERE d.factory_id = $1 AND d.year_label = $2 AND d.invno IS NOT NULL AND TRIM(d.invno) <> ''
+       AND d.invdate >= $3::timestamp AND d.invdate <= $4::timestamp
+       ORDER BY invdate DESC, invno DESC LIMIT 6`
+    : `SELECT 'Mfg' AS type, d.invno, d.invdate, c.cust_name, d.totval, d.taxable_amt
+       FROM dcinv d LEFT JOIN customer c ON c.factory_id = d.factory_id AND c.cust_id = d.custid
+       WHERE d.factory_id = $1 AND d.year_label = $2 AND d.invno IS NOT NULL AND TRIM(d.invno) <> ''
+       UNION ALL
+       SELECT 'Labour' AS type, d.invno, d.invdate, c.cust_name, d.totval, d.taxable_amt
+       FROM dcoutgoinginv d LEFT JOIN customer c ON c.factory_id = d.factory_id AND c.cust_id = d.custid
+       WHERE d.factory_id = $1 AND d.year_label = $2 AND d.invno IS NOT NULL AND TRIM(d.invno) <> ''
+       ORDER BY invdate DESC, invno DESC LIMIT 6`;
+  const recentInvParams = hasDates ? [factoryId, yearLabel, fromDate + " 00:00:00", toDate + " 23:59:59"] : [factoryId, yearLabel];
+  const recentInvRes = await pool.query(recentInvQuery, recentInvParams);
+
+  // 11. Bank Balances
+  const bankRes = await pool.query(
+    `SELECT bank_id, bank_name, COALESCE(bank_op_bal, 0) AS op_bal, is_debit, COALESCE(credit_limit, 0) AS credit_limit
+     FROM bank WHERE factory_id = $1 AND year_label = $2 ORDER BY bank_name`,
+    [factoryId, yearLabel]
+  );
+  const totalBankBalance = bankRes.rows.reduce((sum, b) => sum + (b.is_debit ? Number(b.op_bal) : -Number(b.op_bal)), 0);
+
+  // 12. Receivables & Payables
+  const custBalRes = await pool.query(
+    `SELECT COALESCE(SUM(open_bal), 0) AS total_receivables FROM customer WHERE factory_id = $1 AND year_label = $2`,
+    [factoryId, yearLabel]
+  );
+  const suppBalRes = await pool.query(
+    `SELECT COALESCE(SUM(open_bal), 0) AS total_payables FROM supplier WHERE factory_id = $1 AND year_label = $2`,
+    [factoryId, yearLabel]
+  );
+  const totalReceivables = Number(custBalRes.rows[0]?.total_receivables || 0);
+  const totalPayables = Number(suppBalRes.rows[0]?.total_payables || 0);
+
+  // 13. Top 5 Customers by Sales
+  const topCustQuery = hasDates
+    ? `SELECT COALESCE(c.cust_name, 'Customer') AS name, COALESCE(SUM(d.totval), 0) AS total, COUNT(d.dcinvid) AS count
+       FROM dcinv d LEFT JOIN customer c ON c.factory_id = d.factory_id AND c.cust_id = d.custid
+       WHERE d.factory_id = $1 AND d.year_label = $2 AND d.invno IS NOT NULL AND TRIM(d.invno) <> ''
+       AND d.invdate >= $3::timestamp AND d.invdate <= $4::timestamp
+       GROUP BY c.cust_name ORDER BY total DESC LIMIT 5`
+    : `SELECT COALESCE(c.cust_name, 'Customer') AS name, COALESCE(SUM(d.totval), 0) AS total, COUNT(d.dcinvid) AS count
+       FROM dcinv d LEFT JOIN customer c ON c.factory_id = d.factory_id AND c.cust_id = d.custid
+       WHERE d.factory_id = $1 AND d.year_label = $2 AND d.invno IS NOT NULL AND TRIM(d.invno) <> ''
+       GROUP BY c.cust_name ORDER BY total DESC LIMIT 5`;
+  const topCustRes = await pool.query(topCustQuery, salesMfgParams);
+
+  // 14. Top 5 Suppliers by Purchases
+  const topSuppQuery = hasDates
+    ? `SELECT COALESCE(s.supp_name, 'Supplier') AS name, COALESCE(SUM(p.totval), 0) AS total, COUNT(p.purchid) AS count
+       FROM purchase p LEFT JOIN supplier s ON s.factory_id = p.factory_id AND s.supp_id = p.vendorcode
+       WHERE p.factory_id = $1 AND p.year_label = $2 AND p.invno IS NOT NULL AND TRIM(p.invno) <> ''
+       AND p.invdate >= $3::timestamp AND p.invdate <= $4::timestamp
+       GROUP BY s.supp_name ORDER BY total DESC LIMIT 5`
+    : `SELECT COALESCE(s.supp_name, 'Supplier') AS name, COALESCE(SUM(p.totval), 0) AS total, COUNT(p.purchid) AS count
+       FROM purchase p LEFT JOIN supplier s ON s.factory_id = p.factory_id AND s.supp_id = p.vendorcode
+       WHERE p.factory_id = $1 AND p.year_label = $2 AND p.invno IS NOT NULL AND TRIM(p.invno) <> ''
+       GROUP BY s.supp_name ORDER BY total DESC LIMIT 5`;
+  const topSuppRes = await pool.query(topSuppQuery, purchParams);
+
+  // 15. Time-Series Revenue & Purchases for Graphs
+  const trendSalesRes = await pool.query(
+    `SELECT TO_CHAR(invdate, 'Mon YYYY') AS label, DATE_TRUNC('month', invdate) AS m_date, COALESCE(SUM(totval), 0) AS total
+     FROM dcinv WHERE factory_id = $1 AND year_label = $2 AND invno IS NOT NULL AND TRIM(invno) <> ''
+     GROUP BY label, m_date ORDER BY m_date ASC LIMIT 12`,
+    [factoryId, yearLabel]
+  );
+  const trendPurchRes = await pool.query(
+    `SELECT TO_CHAR(invdate, 'Mon YYYY') AS label, DATE_TRUNC('month', invdate) AS m_date, COALESCE(SUM(totval), 0) AS total
+     FROM purchase WHERE factory_id = $1 AND year_label = $2 AND invno IS NOT NULL AND TRIM(invno) <> ''
+     GROUP BY label, m_date ORDER BY m_date ASC LIMIT 12`,
+    [factoryId, yearLabel]
   );
 
-  const criticalStockCount = stockRes.rows.filter(r => Number(r.current_stock) <= Number(r.rol)).length;
+  const monthMap = new Map();
+  trendSalesRes.rows.forEach(r => {
+    monthMap.set(r.label, { label: r.label, sales: Number(r.total || 0), purch: 0 });
+  });
+  trendPurchRes.rows.forEach(r => {
+    const existing = monthMap.get(r.label) || { label: r.label, sales: 0, purch: 0 };
+    existing.purch = Number(r.total || 0);
+    monthMap.set(r.label, existing);
+  });
+  const trendData = Array.from(monthMap.values());
 
-  // 8. Recent Sales Invoices
-  const recentInvRes = await pool.query(
-    `SELECT 'Mfg' AS type, d.invno, d.invdate, c.cust_name, d.totval, d.taxable_amt
-     FROM dcinv d
-     LEFT JOIN customer c ON c.factory_id = d.factory_id AND c.cust_id = d.custid
-     WHERE d.factory_id = $1 AND d.year_label = $2 AND d.invno IS NOT NULL AND TRIM(d.invno) <> ''
-     UNION ALL
-     SELECT 'Labour' AS type, d.invno, d.invdate, c.cust_name, d.totval, d.taxable_amt
-     FROM dcoutgoinginv d
-     LEFT JOIN customer c ON c.factory_id = d.factory_id AND c.cust_id = d.custid
-     WHERE d.factory_id = $1 AND d.year_label = $2 AND d.invno IS NOT NULL AND TRIM(d.invno) <> ''
-     ORDER BY invdate DESC, invno DESC
-     LIMIT 6`,
-    [session.factory_id, session.year_label]
+  // 16. Production Supervisor data (IWOs, breakdowns)
+  const iwoRes = await pool.query(
+    `SELECT dc_id, dc_no, dc_date, to_whom, dc_rem, po_no, cancl
+     FROM prodn_iwo_iss WHERE factory_id = $1 AND year_label = $2
+     ORDER BY dc_date DESC LIMIT 8`,
+    [factoryId, yearLabel]
   );
+  const brkRes = await pool.query(
+    `SELECT b.id, b.brkdate, m.mach_name, b.brkfrom, b.brkto, b.brkdet, b.detcorrect, b.timespent
+     FROM brkdown b LEFT JOIN machine m ON m.factory_id = b.factory_id AND m.mach_id = b.machid
+     WHERE b.factory_id = $1 AND b.year_label = $2 ORDER BY b.brkdate DESC LIMIT 6`,
+    [factoryId, yearLabel]
+  );
+
+  // 17. QA Inspector data (Inward inspections, calibration)
+  const inspRes = await pool.query(
+    `SELECT q.id, q.ins_no, q.ins_date, q.qty, q.ins_by, q.remarks, i.item_name, c.cust_name
+     FROM inspection_in q
+     LEFT JOIN item i ON i.factory_id = q.factory_id AND i.item_id = q.item_id
+     LEFT JOIN customer c ON c.factory_id = q.factory_id AND c.cust_id = q.cust_id
+     WHERE q.factory_id = $1 AND q.year_label = $2 ORDER BY q.ins_date DESC LIMIT 8`,
+    [factoryId, yearLabel]
+  );
+  const calibRes = await pool.query(
+    `SELECT id, itemid, insgaugeid, nextcalibrate, freq FROM calibrate
+     WHERE factory_id = $1 AND year_label = $2 ORDER BY nextcalibrate ASC LIMIT 6`,
+    [factoryId, yearLabel]
+  );
+
+  // 18. HR data (Staff count, staff loans)
+  const staffRes = await pool.query(
+    `SELECT COUNT(*) AS total_staff, COUNT(*) FILTER (WHERE status_c = true) AS active_staff
+     FROM staff WHERE factory_id = $1 AND year_label = $2`,
+    [factoryId, yearLabel]
+  );
+  const loanRes = await pool.query(
+    `SELECT l.loanid, s.staff_name, l.loanamt, l.loandate, l.balance, l.reason, l.closed
+     FROM staffloan l LEFT JOIN staff s ON s.factory_id = l.factory_id AND s.staff_id = l.staffid
+     WHERE l.factory_id = $1 AND l.year_label = $2 AND (l.closed IS NULL OR l.closed = false)
+     ORDER BY l.loandate DESC LIMIT 6`,
+    [factoryId, yearLabel]
+  );
+
+  // Calculate gross totals
+  const totalSalesVal = Number(salesMfg.total || 0) + Number(salesLab.total || 0);
+  const totalPurchVal = Number(purch.total || 0);
+  const grossMarginVal = totalSalesVal - totalPurchVal;
+  const grossMarginPct = totalSalesVal > 0 ? ((grossMarginVal / totalSalesVal) * 100).toFixed(1) : "0.0";
 
   return sendJson(res, 200, {
     ok: true,
+    activeRole,
+    userRole: userRoleKey,
+    isExecutive,
+    allowedRoles,
+    dateRange: { from: fromDate || "", to: toDate || "" },
     company: {
       name: compName,
       gstin: factory.gstin || "",
@@ -1883,19 +2299,24 @@ async function handleDashboardSummary(req, res) {
       user: session.user_code
     },
     kpis: {
-      totalSales: Number(salesMfg.total || 0) + Number(salesLab.total || 0),
+      totalSales: totalSalesVal,
       salesMfg: Number(salesMfg.total || 0),
       mfgSales: Number(salesMfg.total || 0),
       salesLabour: Number(salesLab.total || 0),
       labourSales: Number(salesLab.total || 0),
       salesCount: Number(salesMfg.count || 0) + Number(salesLab.count || 0),
-      totalPurchases: Number(purch.total || 0),
-      purchases: Number(purch.total || 0),
+      totalPurchases: totalPurchVal,
+      purchases: totalPurchVal,
       purchasesCount: Number(purch.count || 0),
       purchInvoiceCount: Number(purch.count || 0),
       pendingDcCount: totalPendingDcCount,
       pendingDcVal: totalPendingDcVal,
-      criticalStockCount
+      criticalStockCount,
+      grossMargin: grossMarginVal,
+      grossMarginPct: Number(grossMarginPct),
+      bankBalance: totalBankBalance,
+      receivables: totalReceivables,
+      payables: totalPayables
     },
     uninvoicedDcs: uninvoicedDcs.map(d => ({
       refId: d.ref_id,
@@ -1911,7 +2332,7 @@ async function handleDashboardSummary(req, res) {
       val: Number(d.totval || 0),
       type: (d.type === "labour") ? "Labour" : "Mfg"
     })),
-    stockWatch: stockRes.rows.filter(r => Number(r.current_stock) <= Number(r.rol)).map(r => ({
+    stockWatch: criticalStockList.slice(0, 10).map(r => ({
       itemId: r.item_id,
       code: r.item_code || "",
       itemCode: r.item_code || "",
@@ -1934,8 +2355,79 @@ async function handleDashboardSummary(req, res) {
       totVal: Number(r.totval || 0),
       taxableAmt: Number(r.taxable_amt || 0)
     })),
-    metalRates: await getMetalRates()
-  });
+    topCustomers: topCustRes.rows.map(r => ({
+      name: r.name,
+      total: Number(r.total || 0),
+      count: Number(r.count || 0)
+    })),
+    topSuppliers: topSuppRes.rows.map(r => ({
+      name: r.name,
+      total: Number(r.total || 0),
+      count: Number(r.count || 0)
+    })),
+    banks: bankRes.rows.map(b => ({
+      id: b.bank_id,
+      name: b.bank_name,
+      balance: b.is_debit ? Number(b.op_bal) : -Number(b.op_bal),
+      isDebit: b.is_debit
+    })),
+    trend: trendData,
+    production: {
+      iwos: iwoRes.rows.map(i => ({
+        id: i.dc_id,
+        no: i.dc_no,
+        date: formatGstDate(i.dc_date) || (i.dc_date ? String(i.dc_date).slice(0, 10) : ""),
+        toWhom: i.to_whom || "Shop Floor",
+        remarks: i.dc_rem || "",
+        poNo: i.po_no || ""
+      })),
+      breakdowns: brkRes.rows.map(b => ({
+        id: b.id,
+        date: formatGstDate(b.brkdate) || (b.brkdate ? String(b.brkdate).slice(0, 10) : ""),
+        machine: b.mach_name || "Machine",
+        from: b.brkfrom || "",
+        to: b.brkto || "",
+        detail: b.brkdet || "",
+        correction: b.detcorrect || "",
+        timeSpent: b.timespent || ""
+      }))
+    },
+    qa: {
+      inspections: inspRes.rows.map(q => ({
+        id: q.id,
+        no: q.ins_no,
+        date: formatGstDate(q.ins_date) || (q.ins_date ? String(q.ins_date).slice(0, 10) : ""),
+        item: q.item_name || "Item",
+        party: q.cust_name || "Party",
+        qty: Number(q.qty || 0),
+        insBy: q.ins_by || "",
+        remarks: q.remarks || ""
+      })),
+      calibration: calibRes.rows.map(c => ({
+        id: c.id,
+        gaugeId: c.insgaugeid || c.itemid || "Gauge",
+        nextDate: formatGstDate(c.nextcalibrate) || (c.nextcalibrate ? String(c.nextcalibrate).slice(0, 10) : ""),
+        freq: c.freq || 0
+      }))
+    },
+    hr: {
+      totalStaff: Number(staffRes.rows[0]?.total_staff || 0),
+      activeStaff: Number(staffRes.rows[0]?.active_staff || 0),
+      loans: loanRes.rows.map(l => ({
+        id: l.loanid,
+        name: l.staff_name || "Staff",
+        amount: Number(l.loanamt || 0),
+        date: formatGstDate(l.loandate) || (l.loandate ? String(l.loandate).slice(0, 10) : ""),
+        balance: Number(l.balance || 0),
+        reason: l.reason || ""
+      }))
+    },
+      metalRates: await getMetalRates()
+    });
+  } catch (err) {
+    console.error("handleDashboardSummary error:", err);
+    return sendJson(res, 500, { error: err.message || "Failed to load dashboard." });
+  }
 }
 
 async function handleMetalRatesGet(req, res) {
@@ -3859,6 +4351,266 @@ async function handleMeasureDelete(req, res) {
   return sendJson(res, 200, { ok: true, message: "Records Deleted ." });
 }
 
+async function handleItemMoreDetailsGet(req, res, url) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in again." });
+  const itemId = Number(url.searchParams.get("itemId") || 0);
+  if (!itemId) return sendJson(res, 400, { ok: false, error: "Item ID required" });
+
+  const itemRes = await pool.query(
+    `SELECT item_id, item_code, item_name, drg_no, category_code, cycle_time
+     FROM item WHERE factory_id = $1 AND year_label = $2 AND item_id = $3`,
+    [session.factory_id, session.year_label, itemId]
+  );
+  if (!itemRes.rowCount) return sendJson(res, 404, { ok: false, error: "Item not found" });
+  const item = itemRes.rows[0];
+
+  const rmRes = await pool.query(
+    `SELECT item_id, item_code, item_name, measure_unit, category_code
+     FROM item WHERE factory_id = $1 AND year_label = $2 AND hide IS NOT TRUE
+     ORDER BY item_code`,
+    [session.factory_id, session.year_label]
+  );
+
+  let details = null;
+  if (await relationExists("comp_master")) {
+    const compRes = await pool.query(
+      `SELECT c.*, r.item_code AS rm_code, r.item_name AS rm_name, r.measure_unit AS rm_unit
+       FROM comp_master c
+       LEFT JOIN item r ON r.factory_id = c.factory_id AND r.year_label = c.year_label AND r.item_id = c.rm_id
+       WHERE c.factory_id = $1 AND c.year_label = $2 AND c.item_id = $3`,
+      [session.factory_id, session.year_label, itemId]
+    );
+    if (compRes.rowCount > 0) {
+      const row = compRes.rows[0];
+      details = {
+        itemId: row.item_id,
+        rmId: row.rm_id,
+        rmCode: row.rm_code || "",
+        rmName: row.rm_name || "",
+        rmUnit: row.rm_unit || "",
+        weight: row.weight != null ? Number(row.weight) : null,
+        finishedWeight: row.finished_weight != null ? Number(row.finished_weight) : null,
+        scrapWeight: row.scrap_weight != null ? Number(row.scrap_weight) : null,
+        cutLength: row.cut_length != null ? Number(row.cut_length) : null,
+        diaThickness: row.dia_thickness != null ? Number(row.dia_thickness) : null,
+        geometry: row.geometry || "Round Bar",
+        grade: row.grade || "",
+        drgRevNo: row.drg_rev_no || "",
+        drgRevDate: row.drg_rev_date ? new Date(row.drg_rev_date).toISOString().split("T")[0] : "",
+        cycleTime: row.cycle_time != null ? Number(row.cycle_time) : (item.cycle_time != null ? Number(item.cycle_time) : null),
+        machineType: row.machine_type || "",
+        operationDesc: row.operation_desc || "",
+        toolingNotes: row.tooling_notes || "",
+        remarks: row.remarks || ""
+      };
+    }
+  }
+
+  return sendJson(res, 200, {
+    ok: true,
+    item: {
+      id: item.item_id,
+      code: item.item_code || "",
+      name: item.item_name || "",
+      drg: item.drg_no || "",
+      categoryId: item.category_code,
+      cycleTime: item.cycle_time
+    },
+    rawMaterials: rmRes.rows.map((r) => ({
+      id: r.item_id,
+      code: r.item_code,
+      name: r.item_name,
+      unit: r.measure_unit,
+      catId: r.category_code
+    })),
+    details
+  });
+}
+
+async function handleItemMoreDetailsSave(req, res) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in again." });
+  const body = await readBody(req);
+  const itemId = Number(body.itemId);
+  if (!itemId) return sendJson(res, 400, { ok: false, error: "Item ID required" });
+
+  const rmId = body.rmId ? Number(body.rmId) : null;
+  const weight = body.weight !== "" && body.weight != null ? Number(body.weight) : null;
+  const finishedWeight = body.finishedWeight !== "" && body.finishedWeight != null ? Number(body.finishedWeight) : null;
+  const scrapWeight = body.scrapWeight !== "" && body.scrapWeight != null ? Number(body.scrapWeight) : null;
+  const cutLength = body.cutLength !== "" && body.cutLength != null ? Number(body.cutLength) : null;
+  const diaThickness = body.diaThickness !== "" && body.diaThickness != null ? Number(body.diaThickness) : null;
+  const geometry = String(body.geometry || "Round Bar").trim();
+  const grade = String(body.grade || "").trim();
+  const drgRevNo = String(body.drgRevNo || "").trim();
+  const drgRevDate = body.drgRevDate ? body.drgRevDate : null;
+  const cycleTime = body.cycleTime !== "" && body.cycleTime != null ? Number(body.cycleTime) : null;
+  const machineType = String(body.machineType || "").trim();
+  const operationDesc = String(body.operationDesc || "").trim();
+  const toolingNotes = String(body.toolingNotes || "").trim();
+  const remarks = String(body.remarks || "").trim();
+
+  await pool.query(
+    `INSERT INTO comp_master (
+       factory_id, year_label, item_id, rm_id, weight, finished_weight, scrap_weight,
+       cut_length, dia_thickness, geometry, grade, drg_rev_no, drg_rev_date,
+       cycle_time, machine_type, operation_desc, tooling_notes, remarks
+     ) VALUES (
+       $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18
+     )
+     ON CONFLICT (factory_id, year_label, item_id) DO UPDATE SET
+       rm_id = EXCLUDED.rm_id,
+       weight = EXCLUDED.weight,
+       finished_weight = EXCLUDED.finished_weight,
+       scrap_weight = EXCLUDED.scrap_weight,
+       cut_length = EXCLUDED.cut_length,
+       dia_thickness = EXCLUDED.dia_thickness,
+       geometry = EXCLUDED.geometry,
+       grade = EXCLUDED.grade,
+       drg_rev_no = EXCLUDED.drg_rev_no,
+       drg_rev_date = EXCLUDED.drg_rev_date,
+       cycle_time = EXCLUDED.cycle_time,
+       machine_type = EXCLUDED.machine_type,
+       operation_desc = EXCLUDED.operation_desc,
+       tooling_notes = EXCLUDED.tooling_notes,
+       remarks = EXCLUDED.remarks`,
+    [
+      session.factory_id, session.year_label, itemId, rmId, weight, finishedWeight, scrapWeight,
+      cutLength, diaThickness, geometry, grade, drgRevNo, drgRevDate,
+      cycleTime, machineType, operationDesc, toolingNotes, remarks
+    ]
+  );
+
+  if (cycleTime != null) {
+    await pool.query(
+      `UPDATE item SET cycle_time = $4 WHERE factory_id = $1 AND year_label = $2 AND item_id = $3`,
+      [session.factory_id, session.year_label, itemId, cycleTime]
+    );
+  }
+
+  return sendJson(res, 200, { ok: true, message: "Component technical specifications saved successfully." });
+}
+
+async function handleItemAssignmentsGet(req, res, url) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in again." });
+  const itemId = Number(url.searchParams.get("itemId") || 0);
+  if (!itemId) return sendJson(res, 400, { ok: false, error: "Item ID required" });
+
+  const itemRes = await pool.query(
+    `SELECT item_id, item_code, item_name, drg_no
+     FROM item WHERE factory_id = $1 AND year_label = $2 AND item_id = $3`,
+    [session.factory_id, session.year_label, itemId]
+  );
+  if (!itemRes.rowCount) return sendJson(res, 404, { ok: false, error: "Item not found" });
+  const item = itemRes.rows[0];
+
+  const custRes = await pool.query(
+    `SELECT cust_id AS id, cust_name AS name FROM customer
+     WHERE factory_id = $1 AND year_label = $2 AND inactive IS NOT TRUE
+     ORDER BY cust_name`,
+    [session.factory_id, session.year_label]
+  );
+  const vendRes = await pool.query(
+    `SELECT vendor_code AS id, vendor_name AS name FROM vendor
+     WHERE factory_id = $1 AND year_label = $2 AND inactive IS NOT TRUE
+     ORDER BY vendor_name`,
+    [session.factory_id, session.year_label]
+  );
+  const suppRes = await pool.query(
+    `SELECT supp_id AS id, supp_name AS name FROM supplier
+     WHERE factory_id = $1 AND year_label = $2 AND inactive IS NOT TRUE
+     ORDER BY supp_name`,
+    [session.factory_id, session.year_label]
+  );
+
+  const assignRes = await pool.query(
+    `SELECT isub.item_id, isub.name_id AS party_id, isub.class_id, isub.hide,
+            isub.party_item_code, isub.party_item_desc, isub.party_rate,
+            CASE
+              WHEN isub.class_id = 1 THEN (SELECT c.cust_name FROM customer c WHERE c.factory_id = isub.factory_id AND c.year_label = isub.year_label AND c.cust_id = isub.name_id)
+              WHEN isub.class_id = 2 THEN (SELECT v.vendor_name FROM vendor v WHERE v.factory_id = isub.factory_id AND v.year_label = isub.year_label AND v.vendor_code = isub.name_id)
+              WHEN isub.class_id = 3 THEN (SELECT s.supp_name FROM supplier s WHERE s.factory_id = isub.factory_id AND s.year_label = isub.year_label AND s.supp_id = isub.name_id)
+              ELSE 'Unknown'
+            END AS party_name
+     FROM item_sub isub
+     WHERE isub.factory_id = $1 AND isub.year_label = $2 AND isub.item_id = $3
+     ORDER BY isub.class_id, party_name`,
+    [session.factory_id, session.year_label, itemId]
+  );
+
+  return sendJson(res, 200, {
+    ok: true,
+    item: {
+      id: item.item_id,
+      code: item.item_code || "",
+      name: item.item_name || "",
+      drg: item.drg_no || ""
+    },
+    customers: custRes.rows.map((r) => ({ id: r.id, name: r.name || "" })),
+    vendors: vendRes.rows.map((r) => ({ id: r.id, name: r.name || "" })),
+    suppliers: suppRes.rows.map((r) => ({ id: r.id, name: r.name || "" })),
+    assignments: assignRes.rows.map((r) => ({
+      itemId: r.item_id,
+      partyId: r.party_id,
+      classId: r.class_id,
+      className: r.class_id === 1 ? "Customer" : (r.class_id === 2 ? "Vendor" : "Supplier"),
+      partyName: r.party_name || "Unknown Party",
+      partyItemCode: r.party_item_code || "",
+      partyItemDesc: r.party_item_desc || "",
+      partyRate: r.party_rate != null ? Number(r.party_rate) : null,
+      hide: r.hide === true
+    }))
+  });
+}
+
+async function handleItemAssignSave(req, res) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in again." });
+  const body = await readBody(req);
+  const itemId = Number(body.itemId);
+  const partyId = Number(body.partyId);
+  const classId = Number(body.classId || 1);
+  if (!itemId || !partyId) return sendJson(res, 400, { ok: false, error: "Item ID and Party ID required" });
+
+  const partyItemCode = String(body.partyItemCode || "").trim();
+  const partyItemDesc = String(body.partyItemDesc || "").trim();
+  const partyRate = body.partyRate !== "" && body.partyRate != null ? Number(body.partyRate) : null;
+  const hide = body.hide === true;
+
+  await pool.query(
+    `INSERT INTO item_sub (factory_id, year_label, item_id, name_id, class_id, hide, party_item_code, party_item_desc, party_rate)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+     ON CONFLICT (factory_id, year_label, item_id, name_id, class_id) DO UPDATE SET
+       hide = EXCLUDED.hide,
+       party_item_code = EXCLUDED.party_item_code,
+       party_item_desc = EXCLUDED.party_item_desc,
+       party_rate = EXCLUDED.party_rate`,
+    [session.factory_id, session.year_label, itemId, partyId, classId, hide, partyItemCode, partyItemDesc, partyRate]
+  );
+
+  return sendJson(res, 200, { ok: true, message: "Party assigned successfully." });
+}
+
+async function handleItemUnassignSave(req, res) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in again." });
+  const body = await readBody(req);
+  const itemId = Number(body.itemId);
+  const partyId = Number(body.partyId);
+  const classId = Number(body.classId || 1);
+  if (!itemId || !partyId) return sendJson(res, 400, { ok: false, error: "Item ID and Party ID required" });
+
+  await pool.query(
+    `DELETE FROM item_sub
+     WHERE factory_id = $1 AND year_label = $2 AND item_id = $3 AND name_id = $4 AND class_id = $5`,
+    [session.factory_id, session.year_label, itemId, partyId, classId]
+  );
+
+  return sendJson(res, 200, { ok: true, message: "Assignment removed successfully." });
+}
+
 async function bomRights(session) {
   const rights = await loadRights(session);
   if (!rights || rights.mnuBOM === 0) return null;
@@ -3987,20 +4739,32 @@ async function handleBomSave(req, res) {
   if (problem) return sendJson(res, 200, { ok: false, message: problem });
   if (body.confirmed !== true) return sendJson(res, 200, { ok: true, ready: true });
   if (!assembly) return sendJson(res, 200, { ok: false, message: " AssemblyName is invalid ..." });
-  await pool.query(
-    "DELETE FROM assmbly_def WHERE factory_id = $1 AND year_label = $2 AND assmbly_id = $3",
-    [session.factory_id, session.year_label, assembly.id]
-  );
-  for (const line of lines) {
-    if (!(itemNumber(line.qty) > 0)) continue;
-    const part = catalog.find((row) => row.code.toUpperCase() === String(line.code).trim().toUpperCase());
-    await pool.query(
-      `INSERT INTO assmbly_def (factory_id, year_label, assmbly_id, sl_no, item_id, util_qty, is_obsolete)
-       VALUES ($1,$2,$3,$4,$5,$6::double precision,$7)`,
-      [session.factory_id, session.year_label, assembly.id, line.slNo, part.id, itemNumber(line.qty), body.obsolete === true]
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(
+      "DELETE FROM assmbly_def WHERE factory_id = $1 AND year_label = $2 AND assmbly_id = $3",
+      [session.factory_id, session.year_label, assembly.id]
     );
+    for (const line of lines) {
+      if (!(itemNumber(line.qty) > 0)) continue;
+      const part = catalog.find((row) => row.code.toUpperCase() === String(line.code).trim().toUpperCase());
+      await client.query(
+        `INSERT INTO assmbly_def (factory_id, year_label, assmbly_id, sl_no, item_id, util_qty, is_obsolete)
+         VALUES ($1,$2,$3,$4,$5,$6::double precision,$7)`,
+        [session.factory_id, session.year_label, assembly.id, line.slNo, part.id, itemNumber(line.qty), body.obsolete === true]
+      );
+    }
+    await client.query("COMMIT");
+    return sendJson(res, 200, { ok: true, message: mode === "edit" ? "Record Modified ." : "Record Saved ." });
+  } catch (err) {
+    await client.query("ROLLBACK");
+    console.error("handleBomSave error:", err);
+    return sendJson(res, 500, { error: err.message || "Failed to save BOM." });
+  } finally {
+    client.release();
   }
-  return sendJson(res, 200, { ok: true, message: mode === "edit" ? "Record Modified ." : "Record Saved ." });
 }
 
 async function handleBomCopy(req, res) {
@@ -5423,13 +6187,27 @@ function computeLog(input) {
   return { hours, hoursLabel: hoursLabel(hours), cycleLabel, full, targ, bonus, work };
 }
 
-function timingsOverlap(from, to, oldFrom, oldTo) {
+function toIntervalSegments(from, to) {
   const start = clockMinutes(from);
   const end = clockMinutes(to);
-  const oldStart = clockMinutes(oldFrom);
-  const oldEnd = clockMinutes(oldTo);
-  const inside = (start > oldStart && start < oldEnd) || (end > oldStart && end < oldEnd);
-  return inside || (start === oldStart && end === oldEnd);
+  if (start === end) return [];
+  if (start < end) {
+    return [[start, end]];
+  }
+  return [[start, 1440], [0, end]];
+}
+
+function timingsOverlap(from, to, oldFrom, oldTo) {
+  const segsA = toIntervalSegments(from, to);
+  const segsB = toIntervalSegments(oldFrom, oldTo);
+  for (const [s1, e1] of segsA) {
+    for (const [s2, e2] of segsB) {
+      if (Math.max(s1, s2) < Math.min(e1, e2)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function timeText(value) {
@@ -5938,6 +6716,7 @@ async function handleIwoSave(req, res) {
   try {
     await client.query("BEGIN");
     let dcId = currentId;
+    let issueId = 0;
     if (body.mode === "modify") {
       await client.query(
         `UPDATE prodn_iwo_iss SET dc_no = $4, dc_date = $5, to_whom = $6, dc_rem = $7, cost_cntr_id = $8,
@@ -5947,6 +6726,64 @@ async function handleIwoSave(req, res) {
           machineText(body.remarks).trim() || " ", Number(body.costId), storeId, Number(body.customerId) || null,
           machineText(body.poNo).trim(), body.poDate || null]
       );
+
+      // Lookup linked store_iss_id
+      const iwoRow = await client.query(
+        "SELECT store_iss_id FROM prodn_iwo_iss WHERE factory_id = $1 AND year_label = $2 AND dc_id = $3",
+        [session.factory_id, session.year_label, dcId]
+      );
+      issueId = Number(iwoRow.rows[0]?.store_iss_id) || 0;
+
+      if (issueId > 0) {
+        // Restore previously deducted store inventory
+        const issSubs = await client.query(
+          "SELECT item_id, trak FROM store_iss_sub WHERE factory_id = $1 AND year_label = $2 AND id = $3",
+          [session.factory_id, session.year_label, issueId]
+        );
+        for (const line of issSubs.rows) {
+          if (!line.trak) continue;
+          const tokens = String(line.trak).split(",").map(t => t.trim()).filter(Boolean);
+          for (let t = 0; t < tokens.length; t += 2) {
+            const storeAddId = Number(tokens[t]);
+            const qtyRed = Number(tokens[t + 1] || 0);
+            if (storeAddId && qtyRed > 0) {
+              await client.query(
+                `UPDATE store_add_sub
+                 SET bal_qty = bal_qty + $1
+                 WHERE factory_id = $2 AND year_label = $3 AND id = $4 AND item_id = $5`,
+                [qtyRed, session.factory_id, session.year_label, storeAddId, line.item_id]
+              );
+            }
+          }
+        }
+        await client.query(
+          "DELETE FROM store_iss_sub WHERE factory_id = $1 AND year_label = $2 AND id = $3",
+          [session.factory_id, session.year_label, issueId]
+        );
+        await client.query(
+          `UPDATE store_iss SET doi = $4, cost_cntr_id = $5, store_id = $6, to_whom = $7, rem_any = $8
+           WHERE factory_id = $1 AND year_label = $2 AND id = $3`,
+          [session.factory_id, session.year_label, issueId, body.date || null, Number(body.costId), storeId,
+            machineText(body.whom).trim() || " ", machineText(body.remarks).trim() || " "]
+        );
+      } else {
+        const issueNext = await client.query(
+          "SELECT COALESCE(MAX(id), 0) + 1 AS id FROM store_iss WHERE factory_id = $1 AND year_label = $2",
+          [session.factory_id, session.year_label]
+        );
+        issueId = Number(issueNext.rows[0].id);
+        await client.query(
+          `INSERT INTO store_iss (factory_id, year_label, id, doi, ti, cost_cntr_id, store_id, to_whom, rem_any)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+          [session.factory_id, session.year_label, issueId, body.date || null, "", Number(body.costId), storeId,
+            machineText(body.whom).trim() || " ", machineText(body.remarks).trim() || " "]
+        );
+        await client.query(
+          "UPDATE prodn_iwo_iss SET store_iss_id = $4 WHERE factory_id = $1 AND year_label = $2 AND dc_id = $3",
+          [session.factory_id, session.year_label, dcId, issueId]
+        );
+      }
+
       await client.query(
         "DELETE FROM prodn_iwo_iss_sub WHERE factory_id = $1 AND year_label = $2 AND dc_id = $3",
         [session.factory_id, session.year_label, dcId]
@@ -5961,7 +6798,7 @@ async function handleIwoSave(req, res) {
         "SELECT COALESCE(MAX(id), 0) + 1 AS id FROM store_iss WHERE factory_id = $1 AND year_label = $2",
         [session.factory_id, session.year_label]
       );
-      const issueId = Number(issueNext.rows[0].id);
+      issueId = Number(issueNext.rows[0].id);
       await client.query(
         `INSERT INTO store_iss (factory_id, year_label, id, doi, ti, cost_cntr_id, store_id, to_whom, rem_any)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
@@ -5975,36 +6812,37 @@ async function handleIwoSave(req, res) {
           machineText(body.remarks).trim() || " ", Number(body.costId), storeId, Number(body.customerId) || null,
           machineText(body.poNo).trim(), body.poDate || null, issueId]
       );
-      for (const line of prepared) {
-        let issueTrak = "";
-        let remaining = line.qtyOut;
-        const receipts = await client.query(
-          `SELECT s.id, s.bal_qty, s.trak
-           FROM store_add_sub s
-           WHERE s.factory_id = $1 AND s.year_label = $2 AND s.item_id = $3 AND s.bal_qty > 0
-             AND s.id IN (SELECT id FROM store_add WHERE factory_id = $1 AND year_label = $2 AND store_id = $4)
-           ORDER BY s.id`,
-          [session.factory_id, session.year_label, line.outId, storeId]
-        );
-        for (const receipt of receipts.rows) {
-          if (!(remaining > 0)) break;
-          const bal = Number(receipt.bal_qty);
-          const taken = remaining > bal ? bal : remaining;
-          issueTrak += receipt.id + "," + taken + ",";
-          const trak = receipt.trak ? receipt.trak + "," + issueId + "," + taken : issueId + "," + taken;
-          await client.query(
-            "UPDATE store_add_sub SET bal_qty = $4, trak = $5 WHERE factory_id = $1 AND year_label = $2 AND id = $3 AND item_id = $6",
-            [session.factory_id, session.year_label, receipt.id, bal - taken, trak, line.outId]
-          );
-          remaining -= taken;
-          if (!(remaining > 0)) break;
-        }
+    }
+
+    for (const line of prepared) {
+      let issueTrak = "";
+      let remaining = line.qtyOut;
+      const receipts = await client.query(
+        `SELECT s.id, s.bal_qty, s.trak
+         FROM store_add_sub s
+         WHERE s.factory_id = $1 AND s.year_label = $2 AND s.item_id = $3 AND s.bal_qty > 0
+           AND s.id IN (SELECT id FROM store_add WHERE factory_id = $1 AND year_label = $2 AND store_id = $4)
+         ORDER BY s.id FOR UPDATE`,
+        [session.factory_id, session.year_label, line.outId, storeId]
+      );
+      for (const receipt of receipts.rows) {
+        if (!(remaining > 0)) break;
+        const bal = Number(receipt.bal_qty);
+        const taken = remaining > bal ? bal : remaining;
+        issueTrak += receipt.id + "," + taken + ",";
+        const trak = receipt.trak ? receipt.trak + "," + issueId + "," + taken : issueId + "," + taken;
         await client.query(
-          `INSERT INTO store_iss_sub (factory_id, year_label, id, slno, item_id, iss_qty, trak)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-          [session.factory_id, session.year_label, issueId, line.slno, line.outId, line.qtyOut, issueTrak.slice(0, -1)]
+          "UPDATE store_add_sub SET bal_qty = $4, trak = $5 WHERE factory_id = $1 AND year_label = $2 AND id = $3 AND item_id = $6",
+          [session.factory_id, session.year_label, receipt.id, bal - taken, trak, line.outId]
         );
+        remaining -= taken;
+        if (!(remaining > 0)) break;
       }
+      await client.query(
+        `INSERT INTO store_iss_sub (factory_id, year_label, id, slno, item_id, iss_qty, trak)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [session.factory_id, session.year_label, issueId, line.slno, line.outId, line.qtyOut, issueTrak.slice(0, -1)]
+      );
     }
     for (const line of prepared) {
       await client.query(
@@ -6027,6 +6865,18 @@ async function handleIwoSave(req, res) {
   } finally {
     client.release();
   }
+
+  await recordAuditLog(pool, {
+    factoryId: session.factory_id,
+    yearLabel: session.year_label,
+    userCode: session.user_code,
+    username: session.username,
+    action: body.mode === "modify" ? "IWO_ISSUE_MODIFIED" : "IWO_ISSUE_CREATED",
+    module: "PRODUCTION_IWO",
+    recordId: String(dcId),
+    details: { dcId, dcNo: no, storeId, lineCount: prepared.length },
+    severity: "INFO"
+  });
 
   return sendJson(res, 200, { ok: true, message: body.mode === "modify" ? "Record Modified ." : "Record Saved" });
 }
@@ -6099,6 +6949,740 @@ async function handleIwoDelete(req, res) {
   }
 
   return sendJson(res, 200, { ok: true, message: "Record Deleted Successfully." });
+}
+
+async function handleTravelerList(req, res, url) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const status = url.searchParams.get("status") || "ALL";
+    const q = url.searchParams.get("q") || "";
+    const limit = url.searchParams.get("limit") || 50;
+    const offset = url.searchParams.get("offset") || 0;
+
+    const data = await getTravelers(pool, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      status,
+      q,
+      limit,
+      offset
+    });
+    return sendJson(res, 200, { ok: true, data });
+  } catch (err) {
+    console.error("Traveler list error:", err);
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
+}
+
+async function handleTravelerGet(req, res, url) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const id = url.searchParams.get("id");
+    const no = url.searchParams.get("no");
+    const data = await getTravelerById(pool, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      travelerId: id,
+      travelerNo: no
+    });
+    if (!data) return sendJson(res, 404, { ok: false, message: "Route traveler not found" });
+    return sendJson(res, 200, { ok: true, data });
+  } catch (err) {
+    console.error("Traveler get error:", err);
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
+}
+
+async function handleTravelerCreate(req, res) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const body = await readBody(req);
+    const traveler = await createTraveler(pool, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      dcId: body.dcId,
+      dcNo: body.dcNo,
+      heatNo: body.heatNo,
+      batchNo: body.batchNo,
+      partCode: body.partCode,
+      partName: body.partName,
+      drawingRev: body.drawingRev,
+      drawingFileId: body.drawingFileId,
+      plannedQty: body.plannedQty,
+      createdBy: session.username,
+      customStages: body.customStages
+    });
+    return sendJson(res, 200, { ok: true, message: "Route Card / Traveler created successfully", data: traveler });
+  } catch (err) {
+    console.error("Traveler create error:", err);
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
+}
+
+async function handleTravelerStageUpdate(req, res) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const body = await readBody(req);
+    const updated = await updateStageProgress(pool, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      stageId: body.stageId,
+      operatorName: body.operatorName,
+      machineName: body.machineName,
+      qtyOk: body.qtyOk,
+      qtyScrap: body.qtyScrap,
+      qcNotes: body.qcNotes,
+      qcSignoffBy: body.qcSignoffBy || session.username
+    });
+    return sendJson(res, 200, { ok: true, message: "Stage progress logged successfully", data: updated });
+  } catch (err) {
+    console.error("Traveler stage update error:", err);
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
+}
+
+async function handleSpectroList(req, res, url) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const q = url.searchParams.get("q") || "";
+    const limit = url.searchParams.get("limit") || 50;
+    const offset = url.searchParams.get("offset") || 0;
+    const data = await getSpectroList(pool, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      q,
+      limit,
+      offset
+    });
+    return sendJson(res, 200, { ok: true, data });
+  } catch (err) {
+    console.error("Spectro list error:", err);
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
+}
+
+async function handleSpectroGet(req, res, url) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const heatNo = url.searchParams.get("heat_no") || url.searchParams.get("heat") || "";
+    const analysisId = url.searchParams.get("id") || "";
+    const data = await getSpectroByHeatNo(pool, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      heatNo,
+      analysisId
+    });
+    return sendJson(res, 200, { ok: true, data });
+  } catch (err) {
+    console.error("Spectro get error:", err);
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
+}
+
+async function handleSpectroPresets(req, res) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  return sendJson(res, 200, { ok: true, data: ALLOY_PRESETS });
+}
+
+async function handleSpectroSave(req, res) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const body = await readBody(req);
+    const saved = await saveSpectroAnalysis(pool, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      data: body,
+      user: session.username || "Quality Metallurgist"
+    });
+    return sendJson(res, 200, { ok: true, message: "Spectrometer analysis saved successfully", data: saved });
+  } catch (err) {
+    console.error("Spectro save error:", err);
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
+}
+
+async function handlePackingList(req, res, url) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const q = url.searchParams.get("q") || "";
+    const limit = url.searchParams.get("limit") || 50;
+    const offset = url.searchParams.get("offset") || 0;
+    const data = await getPackingConsignmentList(pool, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      q,
+      limit,
+      offset
+    });
+    return sendJson(res, 200, { ok: true, data });
+  } catch (err) {
+    console.error("Packing list error:", err);
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
+}
+
+async function handlePackingGet(req, res, url) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const packingId = url.searchParams.get("id") || "";
+    const packingNo = url.searchParams.get("no") || url.searchParams.get("packing_no") || "";
+    const data = await getPackingConsignmentById(pool, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      packingId: packingId || undefined,
+      packingNo: packingNo || undefined
+    });
+    return sendJson(res, 200, { ok: true, data });
+  } catch (err) {
+    console.error("Packing get error:", err);
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
+}
+
+async function handlePackingItemApw(req, res, url) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const partCode = url.searchParams.get("code") || url.searchParams.get("part") || "";
+    const itemId = url.searchParams.get("item_id") || url.searchParams.get("id") || "";
+    const data = await getItemAPW(pool, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      partCode,
+      itemId
+    });
+    return sendJson(res, 200, { ok: true, data });
+  } catch (err) {
+    console.error("Packing APW error:", err);
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
+}
+
+async function handlePackingSave(req, res) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const body = await readBody(req);
+    const saved = await savePackingConsignment(pool, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      data: body,
+      user: session.username || "Packing Station"
+    });
+    return sendJson(res, 200, { ok: true, message: "Packing consignment saved successfully", data: saved });
+  } catch (err) {
+    console.error("Packing save error:", err);
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
+}
+
+async function handlePackingDelete(req, res) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const body = await readBody(req);
+    const success = await deletePackingConsignment(pool, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      packingId: body.id || body.packing_id
+    });
+    return sendJson(res, 200, { ok: success, message: success ? "Packing consignment deleted" : "Consignment not found" });
+  } catch (err) {
+    console.error("Packing delete error:", err);
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
+}
+
+async function handleGaugeList(req, res, url) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const q = url.searchParams.get("q") || "";
+    const status = url.searchParams.get("status") || "";
+    const standard = url.searchParams.get("standard") || "";
+    const limit = url.searchParams.get("limit") || 50;
+    const offset = url.searchParams.get("offset") || 0;
+    const data = await getGaugeList(pool, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      q,
+      status,
+      standard,
+      limit,
+      offset
+    });
+    return sendJson(res, 200, { ok: true, data });
+  } catch (err) {
+    console.error("Gauge list error:", err);
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
+}
+
+async function handleGaugeGet(req, res, url) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const gaugeId = Number(url.searchParams.get("id") || url.searchParams.get("gauge_id") || 0);
+    const data = await getGaugeById(pool, {
+      factoryId: session.factory_id,
+      gaugeId
+    });
+    return sendJson(res, 200, { ok: true, data });
+  } catch (err) {
+    console.error("Gauge get error:", err);
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
+}
+
+async function handleGaugePresets(req, res) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const presets = getThreadPresets();
+    return sendJson(res, 200, { ok: true, presets });
+  } catch (err) {
+    console.error("Gauge presets error:", err);
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
+}
+
+async function handleGaugeSave(req, res) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const body = await readBody(req);
+    const saved = await saveGauge(pool, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      gaugeData: body,
+      user: session.username || "Metrology Lab"
+    });
+    return sendJson(res, 200, { ok: true, message: "Thread gauge saved successfully", data: saved });
+  } catch (err) {
+    console.error("Gauge save error:", err);
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
+}
+
+async function handleGaugeLogCalib(req, res) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const body = await readBody(req);
+    const saved = await logCalibration(pool, {
+      factoryId: session.factory_id,
+      logData: body,
+      user: session.username || "Metrology Lab"
+    });
+    return sendJson(res, 200, { ok: true, message: "Calibration event logged successfully", data: saved });
+  } catch (err) {
+    console.error("Gauge log calib error:", err);
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
+}
+
+async function handleGaugeIssue(req, res) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const body = await readBody(req);
+    const saved = await issueReturnGauge(pool, {
+      factoryId: session.factory_id,
+      gaugeId: body.gauge_id,
+      location: body.location,
+      issuedTo: body.issued_to,
+      user: session.username || "Tool Crib"
+    });
+    return sendJson(res, 200, { ok: true, message: "Gauge location / issuance updated", data: saved });
+  } catch (err) {
+    console.error("Gauge issue error:", err);
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
+}
+
+async function handleGaugeIncrement(req, res) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const body = await readBody(req);
+    const saved = await incrementGaugeCycles(pool, {
+      factoryId: session.factory_id,
+      gaugeId: body.gauge_id,
+      cycleIncrement: body.increment || 100,
+      user: session.username || "Operator"
+    });
+    return sendJson(res, 200, { ok: true, message: "Cycles updated successfully", data: saved });
+  } catch (err) {
+    console.error("Gauge cycle increment error:", err);
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
+}
+
+async function handleGaugeDelete(req, res) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const body = await readBody(req);
+    const success = await deleteGauge(pool, {
+      factoryId: session.factory_id,
+      gaugeId: body.id || body.gauge_id
+    });
+    return sendJson(res, 200, { ok: success, message: success ? "Gauge deleted" : "Gauge not found" });
+  } catch (err) {
+    console.error("Gauge delete error:", err);
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
+}
+
+async function handleRecipeList(req, res, url) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const q = url.searchParams.get("q") || "";
+    const category = url.searchParams.get("category") || "";
+    const limit = url.searchParams.get("limit") || 50;
+    const offset = url.searchParams.get("offset") || 0;
+    const data = await getRecipeList(pool, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      q,
+      category,
+      limit,
+      offset
+    });
+    return sendJson(res, 200, { ok: true, data });
+  } catch (err) {
+    console.error("Recipe list error:", err);
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
+}
+
+async function handleRecipeGet(req, res, url) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const recipeId = Number(url.searchParams.get("id") || url.searchParams.get("recipe_id") || 0);
+    const data = await getRecipeById(pool, {
+      factoryId: session.factory_id,
+      recipeId
+    });
+    return sendJson(res, 200, { ok: true, data });
+  } catch (err) {
+    console.error("Recipe get error:", err);
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
+}
+
+async function handleRecipePresets(req, res) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    return sendJson(res, 200, { ok: true, presets: TOOLING_PRESETS });
+  } catch (err) {
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
+}
+
+async function handleRecipeSave(req, res) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const body = await readBody(req);
+    const saved = await saveRecipe(pool, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      recipeData: body
+    });
+    return sendJson(res, 200, { ok: true, message: "Recipe saved successfully", data: saved });
+  } catch (err) {
+    console.error("Recipe save error:", err);
+    return sendJson(res, 400, { ok: false, message: err.message });
+  }
+}
+
+async function handleRecipeDelete(req, res) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const body = await readBody(req);
+    const result = await deleteRecipe(pool, {
+      factoryId: session.factory_id,
+      recipeId: body.id || body.recipe_id
+    });
+    return sendJson(res, 200, { ok: true, message: "Recipe deleted" });
+  } catch (err) {
+    console.error("Recipe delete error:", err);
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
+}
+
+async function handleRecipeItems(req, res) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const resItems = await pool.query(
+      `SELECT DISTINCT ON (item_code) item_id, item_code, item_name, drg_no, measure_unit, cycle_time
+       FROM item
+       WHERE factory_id = $1 AND year_label = $2 AND (hide IS NULL OR hide = false)
+       ORDER BY item_code ASC, item_id DESC
+       LIMIT 1000`,
+      [session.factory_id, session.year_label]
+    );
+
+    const resMach = await pool.query(
+      `SELECT DISTINCT ON (mach_name) mach_id, mach_name, mach_model
+       FROM machine
+       WHERE factory_id = $1 AND year_label = $2 AND COALESCE(TRIM(mach_name), '') <> ''
+       ORDER BY mach_name ASC, mach_id DESC`,
+      [session.factory_id, session.year_label]
+    );
+
+    let staffRows = [];
+    try {
+      const resStaff = await pool.query(
+        `SELECT DISTINCT ON (staff_name) staff_id, staff_name, desig
+         FROM staff
+         WHERE factory_id = $1 AND year_label = $2 AND COALESCE(TRIM(staff_name), '') <> ''
+         ORDER BY staff_name ASC, staff_id DESC`,
+        [session.factory_id, session.year_label]
+      );
+      staffRows = resStaff.rows;
+    } catch { /* optional table/columns */ }
+
+    let gaugeRows = [];
+    try {
+      const resGauges = await pool.query(
+        `SELECT gauge_code, thread_spec, gauge_type
+         FROM thread_gauges
+         WHERE factory_id = $1
+         ORDER BY gauge_code ASC
+         LIMIT 200`,
+        [session.factory_id]
+      );
+      gaugeRows = resGauges.rows;
+    } catch { /* thread_gauges optional */ }
+
+    let history = {
+      controllers: [],
+      collets: [],
+      barSizes: [],
+      setters: [],
+      cams: [],
+      gears: [],
+      operations: [],
+      holders: [],
+      inserts: [],
+      grades: []
+    };
+    try {
+      const histQ = await pool.query(
+        `SELECT controller_type, collet_spec, raw_bar_size, approved_by_setter,
+                traub_cam_profile, traub_gear_ratio, tooling_layout
+         FROM machine_setup_recipes
+         WHERE factory_id = $1
+         ORDER BY recipe_id DESC
+         LIMIT 200`,
+        [session.factory_id]
+      );
+      const uniq = (arr) => Array.from(new Set(arr.map((v) => String(v || "").trim()).filter(Boolean)));
+      history.controllers = uniq(histQ.rows.map((r) => r.controller_type));
+      history.collets = uniq(histQ.rows.map((r) => r.collet_spec));
+      history.barSizes = uniq(histQ.rows.map((r) => r.raw_bar_size));
+      history.setters = uniq(histQ.rows.map((r) => r.approved_by_setter));
+      history.cams = uniq(histQ.rows.map((r) => r.traub_cam_profile));
+      history.gears = uniq(histQ.rows.map((r) => r.traub_gear_ratio));
+      const ops = [];
+      const holders = [];
+      const inserts = [];
+      const grades = [];
+      for (const r of histQ.rows) {
+        const list = Array.isArray(r.tooling_layout) ? r.tooling_layout : [];
+        for (const st of list) {
+          if (st?.operation) ops.push(st.operation);
+          if (st?.holder) holders.push(st.holder);
+          if (st?.insert_spec) inserts.push(st.insert_spec);
+          if (st?.grade) grades.push(st.grade);
+        }
+      }
+      history.operations = uniq(ops);
+      history.holders = uniq(holders);
+      history.inserts = uniq(inserts);
+      history.grades = uniq(grades);
+    } catch { /* ignore history query errors */ }
+
+    return sendJson(res, 200, {
+      ok: true,
+      items: resItems.rows,
+      machines: resMach.rows,
+      staff: staffRows,
+      gauges: gaugeRows,
+      history
+    });
+  } catch (err) {
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
+}
+
+async function handleDrawingUpload(req, res) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const body = await readLargeBody(req);
+    const fileName = String(body.fileName || body.name || "").trim();
+    const rawBase64 = String(body.data || "").replace(/^data:[^;]+;base64,/i, "");
+    const buffer = Buffer.from(rawBase64, "base64");
+    if (!fileName || !buffer.length) {
+      return sendJson(res, 400, { ok: false, message: "Please select a valid drawing file (PDF, PNG, JPG, or WEBP)." });
+    }
+
+    const drawing = await saveDrawing(pool, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      fileName,
+      buffer,
+      uploadedBy: session.username || ""
+    });
+
+    const recipeId = Number(body.recipeId || 0);
+    const travelerId = Number(body.travelerId || 0);
+
+    if (recipeId > 0) {
+      const prev = await pool.query(
+        "SELECT drawing_file_id FROM machine_setup_recipes WHERE factory_id = $1 AND recipe_id = $2 LIMIT 1",
+        [session.factory_id, recipeId]
+      );
+      if (prev.rowCount > 0) {
+        await pool.query(
+          "UPDATE machine_setup_recipes SET drawing_file_id = $1, updated_at = CURRENT_TIMESTAMP WHERE factory_id = $2 AND recipe_id = $3",
+          [drawing.drawing_id, session.factory_id, recipeId]
+        );
+        if (prev.rows[0].drawing_file_id) {
+          await deleteDrawingIfUnreferenced(pool, { factoryId: session.factory_id, drawingId: prev.rows[0].drawing_file_id });
+        }
+      }
+    }
+
+    if (travelerId > 0) {
+      const prev = await pool.query(
+        "SELECT drawing_file_id FROM prodn_traveler WHERE factory_id = $1 AND year_label = $2 AND traveler_id = $3 LIMIT 1",
+        [session.factory_id, session.year_label, travelerId]
+      );
+      if (prev.rowCount > 0) {
+        await pool.query(
+          "UPDATE prodn_traveler SET drawing_file_id = $1, updated_at = NOW() WHERE factory_id = $2 AND year_label = $3 AND traveler_id = $4",
+          [drawing.drawing_id, session.factory_id, session.year_label, travelerId]
+        );
+        if (prev.rows[0].drawing_file_id) {
+          await deleteDrawingIfUnreferenced(pool, { factoryId: session.factory_id, drawingId: prev.rows[0].drawing_file_id });
+        }
+      }
+    }
+
+    return sendJson(res, 200, { ok: true, drawing });
+  } catch (err) {
+    console.error("Drawing upload error:", err);
+    return sendJson(res, 400, { ok: false, message: err.message || "Failed to upload drawing." });
+  }
+}
+
+async function handleDrawingFile(req, res, url) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  const drawingId = Number(url.searchParams.get("id") || 0);
+  const row = await getDrawingById(pool, { factoryId: session.factory_id, drawingId });
+  if (!row) return sendJson(res, 404, { error: "Drawing not found." });
+
+  const safeName = String(row.file_name || "drawing").replace(/["\\\r\n]/g, "");
+  res.writeHead(200, {
+    "Content-Type": row.mime_type || "application/octet-stream",
+    "Content-Disposition": `inline; filename="${safeName}"`,
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store"
+  });
+  res.end(row.file_data);
+}
+
+async function handleDrawingDetach(req, res) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  try {
+    const body = await readBody(req);
+    const recipeId = Number(body.recipeId || 0);
+    const travelerId = Number(body.travelerId || 0);
+    let oldDrawingId = Number(body.drawingId || 0) || null;
+
+    if (recipeId > 0) {
+      const prev = await pool.query(
+        "SELECT drawing_file_id FROM machine_setup_recipes WHERE factory_id = $1 AND recipe_id = $2 LIMIT 1",
+        [session.factory_id, recipeId]
+      );
+      oldDrawingId = prev.rows[0]?.drawing_file_id || oldDrawingId;
+      await pool.query(
+        "UPDATE machine_setup_recipes SET drawing_file_id = NULL, updated_at = CURRENT_TIMESTAMP WHERE factory_id = $1 AND recipe_id = $2",
+        [session.factory_id, recipeId]
+      );
+    }
+
+    if (travelerId > 0) {
+      const prev = await pool.query(
+        "SELECT drawing_file_id FROM prodn_traveler WHERE factory_id = $1 AND year_label = $2 AND traveler_id = $3 LIMIT 1",
+        [session.factory_id, session.year_label, travelerId]
+      );
+      oldDrawingId = prev.rows[0]?.drawing_file_id || oldDrawingId;
+      await pool.query(
+        "UPDATE prodn_traveler SET drawing_file_id = NULL, updated_at = NOW() WHERE factory_id = $1 AND year_label = $2 AND traveler_id = $3",
+        [session.factory_id, session.year_label, travelerId]
+      );
+    }
+
+    if (oldDrawingId) {
+      await deleteDrawingIfUnreferenced(pool, { factoryId: session.factory_id, drawingId: oldDrawingId });
+    }
+    return sendJson(res, 200, { ok: true });
+  } catch (err) {
+    console.error("Drawing detach error:", err);
+    return sendJson(res, 500, { ok: false, message: err.message });
+  }
 }
 
 async function openReturnLines(session, refNo) {
@@ -6422,7 +8006,7 @@ async function issueFromStore(client, session, issueId, storeId, itemId, qty, sl
      FROM store_add_sub s
      WHERE s.factory_id = $1 AND s.year_label = $2 AND s.item_id = $3 AND s.bal_qty > 0
        AND s.id IN (SELECT id FROM store_add WHERE factory_id = $1 AND year_label = $2 AND store_id = $4)
-     ORDER BY s.id`,
+     ORDER BY s.id FOR UPDATE`,
     [session.factory_id, session.year_label, itemId, storeId]
   );
   for (const receipt of receipts.rows) {
@@ -6450,7 +8034,7 @@ async function issueFromItem(client, session, issueId, itemId, qty, slno) {
   const receipts = await client.query(
     `SELECT id, bal_qty, trak FROM store_add_sub
      WHERE factory_id = $1 AND year_label = $2 AND item_id = $3 AND bal_qty > 0
-     ORDER BY id`,
+     ORDER BY id FOR UPDATE`,
     [session.factory_id, session.year_label, itemId]
   );
   for (const receipt of receipts.rows) {
@@ -6477,7 +8061,7 @@ async function issueFromReturnReceipt(client, session, issueId, receiptId, itemI
   let remaining = qty;
   const receipts = await client.query(
     `SELECT id, bal_qty, trak FROM store_add_sub
-     WHERE factory_id = $1 AND year_label = $2 AND id = $3 AND item_id = $4 AND bal_qty > 0`,
+     WHERE factory_id = $1 AND year_label = $2 AND id = $3 AND item_id = $4 AND bal_qty > 0 FOR UPDATE`,
     [session.factory_id, session.year_label, receiptId, itemId]
   );
   for (const receipt of receipts.rows) {
@@ -8353,6 +9937,36 @@ async function handleCorresCount(req, res, url) {
   });
 }
 
+function isAllowedUploadBuffer(buffer, filename) {
+  if (!buffer || buffer.length < 4) return false;
+  const lower = String(filename || "").toLowerCase();
+  const blockedExtensions = [
+    ".exe", ".bat", ".cmd", ".sh", ".ps1", ".vbs", ".msi", ".jar",
+    ".html", ".htm", ".xhtml", ".shtml", ".php", ".phtml", ".svg",
+    ".js", ".mjs", ".cgi", ".pl", ".py", ".rb", ".asp", ".aspx"
+  ];
+  if (blockedExtensions.some((ext) => lower.endsWith(ext))) return false;
+
+  // Magic byte checks
+  // PDF: %PDF-
+  if (buffer[0] === 0x25 && buffer[1] === 0x50 && buffer[2] === 0x44 && buffer[3] === 0x46) return true;
+  // PNG: \x89PNG
+  if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) return true;
+  // JPEG: 0xFF 0xD8 0xFF
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return true;
+  // PK zip-based (XLSX, DOCX, etc.)
+  if (buffer[0] === 0x50 && buffer[1] === 0x4b && buffer[2] === 0x03 && buffer[3] === 0x04) return true;
+  // RIFF (WEBP)
+  if (buffer[0] === 0x52 && buffer[1] === 0x49 && buffer[2] === 0x46 && buffer[3] === 0x46) return true;
+
+  // Plain text / CSV
+  const sample = buffer.slice(0, Math.min(buffer.length, 512)).toString("utf8");
+  if (!/[\x00-\x08\x0B\x0C\x0E-\x1F]/.test(sample) && !/<\s*(script|html|body|svg|object|embed)/i.test(sample)) {
+    if (lower.endsWith(".txt") || lower.endsWith(".csv")) return true;
+  }
+  return false;
+}
+
 async function handleCorresSave(req, res) {
   const session = await openSession(req);
   if (!session) return sendJson(res, 401, { error: "Sign in first." });
@@ -8360,6 +9974,14 @@ async function handleCorresSave(req, res) {
   const name = String(body.name || "").trim();
   const data = Buffer.from(String(body.data || ""), "base64");
   if (!name || !data.length) return sendJson(res, 200, { error: "Choose a file first." });
+
+  // Unrestricted file upload defense: Magic byte header and dangerous extension check
+  if (!isAllowedUploadBuffer(data, name)) {
+    return sendJson(res, 400, {
+      error: "Unsupported or unsafe file type. Only verified PDF, PNG, JPG, WEBP, XLSX, DOCX, and CSV files are permitted."
+    });
+  }
+
   const next = await pool.query(
     "SELECT COALESCE(MAX(id), 0) + 1 AS id FROM file_corres WHERE factory_id = $1 AND year_label = $2",
     [session.factory_id, session.year_label]
@@ -8394,7 +10016,8 @@ async function handleCorresFile(req, res, url) {
   const name = String(row.rows[0].file_name || "file").replace(/["\\\r\n]/g, "");
   res.writeHead(200, {
     "Content-Type": "application/octet-stream",
-    "Content-Disposition": `inline; filename="${name}"`,
+    "Content-Disposition": `attachment; filename="${name}"`,
+    "X-Content-Type-Options": "nosniff",
     "Cache-Control": "no-store"
   });
   res.end(row.rows[0].file_data);
@@ -8566,6 +10189,100 @@ async function poVendorItems(session, vendorCode) {
   return fallback.rows;
 }
 
+async function poEnquiries(session, vendorCode) {
+  if (!(await relationExists("enquiry"))) return [];
+  const res = await pool.query(
+    `SELECT e.enq_id, e.enq_no, e.enq_date, e.vendor_code, v.vendor_name,
+            e.kind_attn, e.test_cert, e.no_of_items, e.tot_val,
+            EXISTS (
+              SELECT 1 FROM purch_po p
+              WHERE p.factory_id = e.factory_id
+                AND p.year_label = e.year_label
+                AND p.vendor_code = e.vendor_code
+                AND LOWER(TRIM(COALESCE(p.ref_quote_no, ''))) = LOWER(TRIM(COALESCE(e.enq_no, '')))
+            ) AS has_po
+     FROM enquiry e
+     LEFT JOIN vendor v
+       ON v.factory_id = e.factory_id AND v.year_label = e.year_label AND v.vendor_code = e.vendor_code
+     WHERE e.factory_id = $1 AND e.year_label = $2
+       AND ($3::int = 0 OR e.vendor_code = $3)
+     ORDER BY e.enq_id DESC
+     LIMIT 200`,
+    [session.factory_id, session.year_label, vendorCode || 0]
+  );
+  return res.rows.map((r) => ({
+    id: Number(r.enq_id),
+    no: r.enq_no || "",
+    date: enqDay(r.enq_date),
+    vendorCode: Number(r.vendor_code) || 0,
+    vendorName: r.vendor_name || "",
+    attn: r.kind_attn || "",
+    cert: r.test_cert === true,
+    noOfItems: Number(r.no_of_items) || 0,
+    totVal: Number(r.tot_val) || 0,
+    hasPo: r.has_po === true
+  }));
+}
+
+async function handlePoEnquiryDetails(req, res, url) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+  const enqId = Number(url.searchParams.get("id") || 0);
+  if (!enqId) return sendJson(res, 400, { error: "Missing enquiry id." });
+
+  const head = await pool.query(
+    `SELECT e.enq_id, e.enq_no, e.enq_date, e.vendor_code, v.vendor_name,
+            e.kind_attn, e.test_cert, e.remark
+     FROM enquiry e
+     LEFT JOIN vendor v
+       ON v.factory_id = e.factory_id AND v.year_label = e.year_label AND v.vendor_code = e.vendor_code
+     WHERE e.factory_id = $1 AND e.year_label = $2 AND e.enq_id = $3`,
+    [session.factory_id, session.year_label, enqId]
+  );
+  if (head.rowCount === 0) return sendJson(res, 404, { error: "Enquiry not found." });
+  const h = head.rows[0];
+
+  const linesRes = await pool.query(
+    `SELECT es.sl_no, es.item_id, es.uom, es.moq, es.rate,
+            i.item_code, i.item_name, i.measure_unit, i.category_code,
+            (SELECT COALESCE(SUM(st.bal_qty), 0) FROM store_add_sub st
+             WHERE st.factory_id = es.factory_id AND st.year_label = es.year_label AND st.item_id = es.item_id) AS current_stock
+     FROM enquiry_sub es
+     LEFT JOIN item i
+       ON i.factory_id = es.factory_id AND i.year_label = es.year_label AND i.item_id = es.item_id
+     WHERE es.factory_id = $1 AND es.year_label = $2 AND es.enq_id = $3
+     ORDER BY es.sl_no, es.item_id`,
+    [session.factory_id, session.year_label, enqId]
+  );
+
+  sendJson(res, 200, {
+    ok: true,
+    enquiry: {
+      id: Number(h.enq_id),
+      no: h.enq_no || "",
+      date: enqDay(h.enq_date),
+      vendorCode: Number(h.vendor_code) || 0,
+      vendorName: h.vendor_name || "",
+      attn: h.kind_attn || "",
+      cert: h.test_cert === true,
+      remark: h.remark || "",
+      lines: linesRes.rows
+        .filter((r) => r.item_code)
+        .map((r) => ({
+          id: Number(r.item_id),
+          code: r.item_code,
+          name: r.item_name || "",
+          uom: r.uom || r.measure_unit || "",
+          qty: Number(r.moq) || 0,
+          rate: Number(r.rate) || 0,
+          discount: 0,
+          catCode: Number(r.category_code) || 0,
+          currentStock: Number(r.current_stock) || 0
+        }))
+    }
+  });
+}
+
 async function poBundle(session, poId, vendorCodeOverride) {
   const prefix = await pool.query(
     "SELECT prefix_po, retrk_rej_purch FROM misc WHERE factory_id = $1 AND year_label = $2",
@@ -8651,6 +10368,8 @@ async function poBundle(session, poId, vendorCodeOverride) {
         noOfItems: Number(h.no_of_items) || 0,
         body: h.body || "",
         retrkRej: h.retrk_rej === true,
+        potally: h.potally === true,
+        isClosed: h.is_closed === true,
         lines: lines.rows.map((row) => ({
           sl: Number(row.slno),
           itemId: Number(row.item_id),
@@ -8669,7 +10388,11 @@ async function poBundle(session, poId, vendorCodeOverride) {
   }
 
   const vCode = vendorCodeOverride || (note ? note.vendorCode : (vendors.rows[0] ? Number(vendors.rows[0].vendor_code) : 0));
-  const items = await poVendorItems(session, vCode);
+  const enqVendorCode = note ? Number(note.vendorCode || 0) : (vendorCodeOverride || 0);
+  const [items, enquiries] = await Promise.all([
+    poVendorItems(session, vCode),
+    poEnquiries(session, enqVendorCode)
+  ]);
 
   return {
     prefix: prefix.rowCount ? String(prefix.rows[0].prefix_po || "").trim() : "",
@@ -8680,6 +10403,7 @@ async function poBundle(session, poId, vendorCodeOverride) {
     measurements: measurements.rows.map((m) => m.measure_code),
     attentions: attentions.rows.map((a) => a.kind_attn),
     items: items.map((i) => ({ id: Number(i.item_id), code: i.item_code, name: i.item_name, uom: i.measure_unit, rate: Number(i.rate) || 0, catCode: Number(i.category_code) || 0, currentStock: Number(i.current_stock) || 0 })),
+    enquiries,
     ids: ids.rows.map((r) => Number(r.poid)),
     next,
     note
@@ -8757,7 +10481,10 @@ async function handlePoVendorItems(req, res, url) {
   const session = await openSession(req);
   if (!session) return sendJson(res, 401, { error: "Sign in first." });
   const vendorCode = Number(url.searchParams.get("vendor") || 0);
-  const items = await poVendorItems(session, vendorCode);
+  const [items, enquiries] = await Promise.all([
+    poVendorItems(session, vendorCode),
+    poEnquiries(session, vendorCode)
+  ]);
   sendJson(res, 200, {
     items: items.map((i) => ({
       id: Number(i.item_id),
@@ -8767,7 +10494,8 @@ async function handlePoVendorItems(req, res, url) {
       rate: Number(i.rate) || 0,
       catCode: Number(i.category_code) || 0,
       currentStock: Number(i.current_stock) || 0
-    }))
+    })),
+    enquiries
   });
 }
 
@@ -8935,6 +10663,19 @@ async function handlePoSave(req, res) {
   } finally {
     client.release();
   }
+
+  await recordAuditLog(pool, {
+    factoryId: session.factory_id,
+    yearLabel: session.year_label,
+    userCode: session.user_code,
+    username: session.username,
+    action: existingId ? "UPDATE_PO" : "CREATE_PO",
+    module: "PURCHASE_ORDER",
+    recordId: String(id),
+    details: { poId: id, poNo: no, vendorCode, itemCount: checked.ready.length, totalVal },
+    severity: "INFO"
+  });
+
   const bundle = await poBundle(session, id);
   bundle.ok = true;
   sendJson(res, 200, bundle);
@@ -9437,7 +11178,7 @@ async function handleGrnSave(req, res) {
       if (poId && !isOpenPo && toStock > 0) {
         let remainingToDeduct = toStock;
         const openPoLines = await client.query(
-          "SELECT slno, qty_to_reci FROM purch_po_sub WHERE factory_id = $1 AND year_label = $2 AND poid = $3 AND item_id = $4 AND qty_to_reci > 0 ORDER BY slno ASC",
+          "SELECT slno, qty_to_reci FROM purch_po_sub WHERE factory_id = $1 AND year_label = $2 AND poid = $3 AND item_id = $4 AND qty_to_reci > 0 ORDER BY slno ASC FOR UPDATE",
           [session.factory_id, session.year_label, poId, itemId]
         );
         for (const pol of openPoLines.rows) {
@@ -9473,10 +11214,32 @@ async function handleGrnSave(req, res) {
           "UPDATE purch_po SET potally = true WHERE factory_id = $1 AND year_label = $2 AND poid = $3",
           [session.factory_id, session.year_label, poId]
         );
+        await recordAuditLog(pool, {
+          factoryId: session.factory_id,
+          yearLabel: session.year_label,
+          userCode: session.user_code,
+          username: session.username,
+          action: "PO_RECEIVED_FULFILLED",
+          module: "PURCHASE_GRN",
+          recordId: String(poId),
+          details: { poId, purchId, reason: "All line items received; balance qty is zero" },
+          severity: "INFO"
+        });
       }
     }
 
     await client.query("COMMIT");
+    await recordAuditLog(pool, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      userCode: session.user_code,
+      username: session.username,
+      action: "GRN_SAVED",
+      module: "PURCHASE_GRN",
+      recordId: String(purchId),
+      details: { purchId, poId, invoiceNo: body.invoiceNo || body.invoiceno },
+      severity: "INFO"
+    });
     const bundle = await grnBundle(session, purchId);
     bundle.ok = true;
     bundle.message = "Record Saved .";
@@ -10639,8 +12402,57 @@ async function handleInvPurchSave(req, res) {
     const totalGst = Number(body.totalGst || 0);
     const roundOff = Number(body.roundOff || 0);
 
+    // Validate invoice mathematical consistency under GST (BUG-PURCH-01)
+    if (taxRegime === "GST" && taxableAmt > 0) {
+      const calcTot = taxableAmt + totalGst + roundOff + packForwd + insurance + anyOtherChrg;
+      if (Math.abs(calcTot - totVal) > 2.0) {
+        await client.query("ROLLBACK");
+        return sendJson(res, 200, {
+          error: `Total Invoice Value (₹${totVal.toFixed(2)}) must match Taxable Amount + GST + Charges (₹${calcTot.toFixed(2)}) within ₹2.`
+        });
+      }
+    }
+
+    // Compute per-purchId breakdown if multiple DCs are batched into one invoice
+    const purchIdShares = {};
+    if (purchIds.length > 1 && lines.length > 0) {
+      for (const l of lines) {
+        const pid = Number(l.purchId);
+        if (!pid) continue;
+        if (!purchIdShares[pid]) purchIdShares[pid] = { lineTot: 0, taxable: 0, cgst: 0, sgst: 0, igst: 0 };
+        const lTaxable = Number(l.taxableAmt || l.amount || 0);
+        const lGst = Number(l.gstRate || 0);
+        const lCgst = Number(l.cgstAmt || (lTaxable * lGst / 200) || 0);
+        const lSgst = Number(l.sgstAmt || (lTaxable * lGst / 200) || 0);
+        const lIgst = Number(l.igstAmt || 0);
+        purchIdShares[pid].taxable += lTaxable;
+        purchIdShares[pid].cgst += lCgst;
+        purchIdShares[pid].sgst += lSgst;
+        purchIdShares[pid].igst += lIgst;
+        purchIdShares[pid].lineTot += (lTaxable + lCgst + lSgst + lIgst);
+      }
+    }
+
     // Update headers for all selected DCs
     for (const pid of purchIds) {
+      let pTotVal = totVal;
+      let pTaxable = taxableAmt;
+      let pCgst = cgstAmt;
+      let pSgst = sgstAmt;
+      let pIgst = igstAmt;
+      let pTotGst = totalGst;
+      let pRoundOff = roundOff;
+
+      if (purchIds.length > 1 && purchIdShares[pid]) {
+        pTotVal = Math.round(purchIdShares[pid].lineTot * 100) / 100;
+        pTaxable = Math.round(purchIdShares[pid].taxable * 100) / 100;
+        pCgst = Math.round(purchIdShares[pid].cgst * 100) / 100;
+        pSgst = Math.round(purchIdShares[pid].sgst * 100) / 100;
+        pIgst = Math.round(purchIdShares[pid].igst * 100) / 100;
+        pTotGst = Math.round((pCgst + pSgst + pIgst) * 100) / 100;
+        pRoundOff = 0;
+      }
+
       await client.query(
         `UPDATE purchase
          SET invno = $1, invdate = $2, invdatet = $3, altvendorcode = $4,
@@ -10653,9 +12465,9 @@ async function handleInvPurchSave(req, res) {
         [
           invNo, invDate, invDateT, altVendorCode,
           packForwd, insurance, anyOtherChrg, payTerm || " ",
-          vatrCst, currId, rateToday, totVal,
+          vatrCst, currId, rateToday, pTotVal,
           remarks || " ",
-          taxRegime, taxableAmt, cgstAmt, sgstAmt, igstAmt, totalGst, roundOff,
+          taxRegime, pTaxable, pCgst, pSgst, pIgst, pTotGst, pRoundOff,
           session.factory_id, session.year_label, pid
         ]
       );
@@ -11313,6 +13125,7 @@ async function mfgpoBundle(session, targetPoId) {
         currId: row.currid || 1,
         todayVal: Number(row.todayval || 1).toFixed(2),
         reTrkRej: row.retrkrej === true,
+        potally: row.potally === true,
         followupDate: row.followupdate ? new Date(row.followupdate).toISOString().slice(0, 10) : "",
         mfgPoFollowupNo: row.mfgpofollowupno || "",
         lines: linesQ.rows.map((s) => {
@@ -11327,6 +13140,8 @@ async function mfgpoBundle(session, targetPoId) {
             name: s.item_name || "",
             uom: s.uom || "",
             qty: String(s.qty ?? ""),
+            qtyToSend: String(s.qtytosend ?? s.qty ?? ""),
+            statusc: s.statusc === true,
             rate: String(s.rate ?? ""),
             discount: String(s.discount ?? "0"),
             dueDate: s.duedate ? new Date(s.duedate).toISOString().slice(0, 10) : "",
@@ -13262,6 +15077,8 @@ async function dcBundle(session, targetDcInvId) {
         poDate: row.podate ? new Date(row.podate).toISOString().slice(0, 10) : "",
         girNo: row.girno || "",
         dcSigned: row.dcsign === true,
+        statusc: row.statusc === true,
+        invNo: row.invno || "",
         remark: row.dcrem || "",
         lines: linesQ.rows.map((s) => ({
           slno: s.slno,
@@ -13518,7 +15335,7 @@ async function handleDcSave(req, res) {
     const sl = readyLines.length + 1;
     const qty = Number(l.qty || 0);
     if (qty <= 0 || !Number.isFinite(qty)) {
-      return sendJson(res, 200, { error: `In Row: ${sl} , Qty should not be greater than 0` });
+      return sendJson(res, 200, { error: `In Row: ${sl} , Qty should be greater than 0` });
     }
 
     const itemQ = await pool.query(
@@ -13606,17 +15423,39 @@ async function handleDcSave(req, res) {
         ]
       );
     } else {
+      const oldHead = await client.query(
+        "SELECT storeid FROM dcinv WHERE factory_id = $1 AND year_label = $2 AND dcinvid = $3",
+        [session.factory_id, session.year_label, dcInvId]
+      );
+      const oldStoreId = oldHead.rowCount ? Number(oldHead.rows[0].storeid) : storeId;
+
       const oldLines = await client.query(
         "SELECT itemid, qty FROM dcinvsub WHERE factory_id = $1 AND year_label = $2 AND dcinvid = $3",
         [session.factory_id, session.year_label, dcInvId]
       );
-      if (poId) {
-        for (const ol of oldLines.rows) {
+      for (const ol of oldLines.rows) {
+        if (poId) {
           await client.query(
             "UPDATE mfgposub SET qtytosend = qtytosend + $4, statusc = false WHERE factory_id = $1 AND year_label = $2 AND poid = $3 AND itemid = $5",
             [session.factory_id, session.year_label, poId, Number(ol.qty), Number(ol.itemid)]
           );
         }
+        // [BUG-INV-01] Restore store inventory balance before re-deducting updated quantities
+        const firstBatch = await client.query(
+          `SELECT s.id FROM store_add_sub s
+           JOIN store_add a ON a.factory_id = s.factory_id AND a.year_label = s.year_label AND a.id = s.id
+           WHERE s.factory_id = $1 AND s.year_label = $2 AND a.store_id = $3 AND s.item_id = $4
+           ORDER BY s.id DESC LIMIT 1`,
+          [session.factory_id, session.year_label, oldStoreId, Number(ol.itemid)]
+        );
+        if (firstBatch.rowCount) {
+          await client.query(
+            "UPDATE store_add_sub SET bal_qty = bal_qty + $4 WHERE factory_id = $1 AND year_label = $2 AND id = $3 AND item_id = $5",
+            [session.factory_id, session.year_label, firstBatch.rows[0].id, Number(ol.qty), Number(ol.itemid)]
+          );
+        }
+      }
+      if (poId) {
         await client.query(
           "UPDATE mfgpo SET potally = false WHERE factory_id = $1 AND year_label = $2 AND poid = $3",
           [session.factory_id, session.year_label, poId]
@@ -13694,14 +15533,14 @@ async function handleDcSave(req, res) {
         );
       }
 
-      // Deduct from store inventory (FIFO from store_add_sub)
+      // Deduct from store inventory (FIFO from store_add_sub with row-level lock)
       let remainDeduct = rl.qty;
       const batches = await client.query(
         `SELECT s.id, s.bal_qty
          FROM store_add_sub s
          JOIN store_add a ON a.factory_id = s.factory_id AND a.year_label = s.year_label AND a.id = s.id
          WHERE s.factory_id = $1 AND s.year_label = $2 AND a.store_id = $3 AND s.item_id = $4 AND s.bal_qty > 0
-         ORDER BY s.id ASC`,
+         ORDER BY s.id ASC FOR UPDATE OF s`,
         [session.factory_id, session.year_label, storeId, rl.itemId]
       );
       for (const b of batches.rows) {
@@ -13726,10 +15565,32 @@ async function handleDcSave(req, res) {
           "UPDATE mfgpo SET potally = true WHERE factory_id = $1 AND year_label = $2 AND poid = $3",
           [session.factory_id, session.year_label, poId]
         );
+        await recordAuditLog(pool, {
+          factoryId: session.factory_id,
+          yearLabel: session.year_label,
+          userCode: session.user_code,
+          username: session.username,
+          action: "PO_DISPATCH_FULFILLED",
+          module: "SALES_DISPATCH",
+          recordId: String(poId),
+          details: { poId, dcInvId, reason: "All items dispatched; balance quantity is zero" },
+          severity: "INFO"
+        });
       }
     }
 
     await client.query("COMMIT");
+    await recordAuditLog(pool, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      userCode: session.user_code,
+      username: session.username,
+      action: "DC_DISPATCHED",
+      module: "SALES_DISPATCH",
+      recordId: String(dcInvId),
+      details: { dcInvId, poId, storeId, linesCount: readyLines.length },
+      severity: "INFO"
+    });
 
     const bundle = await dcBundle(session, dcInvId);
     bundle.ok = true;
@@ -14211,6 +16072,32 @@ async function handleInvoiceMfgSave(req, res) {
     const igstAmt = Number(body.igstAmt || 0);
     const totalGst = Number(body.totalGst || 0);
     const roundOff = Number(body.roundOff || 0);
+
+    // Business Logic / Price Tampering Defense:
+    // Validate line item amounts from dcinvsub to verify server-side invoice total integrity
+    const lineSubRes = await client.query(
+      `SELECT COALESCE(SUM(COALESCE(amt, qty * rate, 0)), 0) AS goods_total
+       FROM dcinvsub
+       WHERE factory_id = $1 AND year_label = $2 AND dcinvid = ANY($3::int[])`,
+      [session.factory_id, session.year_label, dcIds]
+    );
+    const goodsTotal = Number(lineSubRes.rows[0]?.goods_total || 0);
+    if (goodsTotal > 0) {
+      const expectedTaxable = goodsTotal + packForwardInRs + anyOtherChrg;
+      let expectedGst = 0;
+      if (igstRate > 0) {
+        expectedGst = Math.round(expectedTaxable * (igstRate / 100) * 100) / 100;
+      } else if (cgstRate > 0 || sgstRate > 0) {
+        expectedGst = Math.round(expectedTaxable * ((cgstRate + sgstRate) / 100) * 100) / 100;
+      }
+      const expectedTotal = expectedTaxable + expectedGst + roundOff;
+      if (Math.abs(expectedTotal - totVal) > 10.0) {
+        await client.query("ROLLBACK");
+        return sendJson(res, 400, {
+          error: `Invoice total verification failed: calculated value (₹${expectedTotal.toFixed(2)}) deviates significantly from submitted value (₹${totVal}).`
+        });
+      }
+    }
 
     // Update each DC in dcinv
     for (const dcId of dcIds) {
@@ -15801,15 +17688,18 @@ async function handleSubconDcOutSupplierPos(req, res, url) {
      ORDER BY poid DESC`,
     [session.factory_id, session.year_label, suppId]
   );
+  const orders = q.rows.map(r => ({
+    poId: Number(r.poid),
+    poNo: r.pono,
+    poDate: r.podate ? r.podate.toISOString().slice(0, 10) : "",
+    isOpen: Boolean(r.isopenpo),
+    isOpenPO: Boolean(r.isopenpo),
+    costCntrId: r.costcntrid ? Number(r.costcntrid) : null
+  }));
   return sendJson(res, 200, {
     ok: true,
-    pos: q.rows.map(r => ({
-      poId: Number(r.poid),
-      poNo: r.pono,
-      poDate: r.podate ? r.podate.toISOString().slice(0, 10) : "",
-      isOpenPO: Boolean(r.isopenpo),
-      costCntrId: r.costcntrid ? Number(r.costcntrid) : null
-    }))
+    pos: orders,
+    orders: orders
   });
 }
 
@@ -15818,9 +17708,18 @@ async function handleSubconDcOutPoLines(req, res, url) {
   if (!session) return sendJson(res, 401, { error: "Sign in first." });
   const poNo = String(url.searchParams.get("poNo") || "").trim();
   const suppId = Number(url.searchParams.get("suppId") || 0);
+  const storeId = Number(url.searchParams.get("storeId") || 0);
 
   const q = await pool.query(
-    `SELECT sub.*, i.item_code, i.item_name, i.measure_unit, 0 as stk_qty
+    `SELECT sub.*, i.item_code, i.item_name, i.measure_unit,
+            COALESCE((
+              SELECT SUM(s.bal_qty)
+              FROM store_add_sub s
+              JOIN store_add a ON a.factory_id = s.factory_id AND a.year_label = s.year_label AND a.id = s.id
+              WHERE s.factory_id = sub.factory_id AND s.year_label = sub.year_label
+                AND s.item_id = sub.itemid
+                AND ($5::int = 0 OR a.store_id = $5)
+            ), 0) AS stk_qty
      FROM subconposub sub
      JOIN subconpo po ON po.factory_id = sub.factory_id AND po.year_label = sub.year_label AND po.poid = sub.poid
      LEFT JOIN item i ON i.factory_id = sub.factory_id AND i.year_label = sub.year_label AND i.item_id = sub.itemid
@@ -15828,7 +17727,7 @@ async function handleSubconDcOutPoLines(req, res, url) {
        AND LOWER(TRIM(po.pono)) = LOWER(TRIM($3))
        AND ($4 = 0 OR po.suppid = $4)
      ORDER BY sub.slno`,
-    [session.factory_id, session.year_label, poNo, suppId]
+    [session.factory_id, session.year_label, poNo, suppId, storeId]
   );
 
   return sendJson(res, 200, {
@@ -16001,8 +17900,8 @@ async function handleSubconDcOutSave(req, res) {
       finalDcId = Number(maxRes.rows[0].next_id || 1);
     }
 
-    const dcDateVal = body.dcDate || new Date().toISOString().slice(0, 10);
-    const poDateVal = body.poDate || null;
+    const dcDateVal = parseDateOrNull(body.dcDate) || new Date().toISOString().slice(0, 10);
+    const poDateVal = parseDateOrNull(body.poDate);
     const noOfItemsVal = lines.length;
     const goodsQtyVal = lines.reduce((acc, l) => acc + Number(l.qtyOut || 0), 0);
     const balQtyVal = lines.reduce((acc, l) => acc + Number(l.qtyIn || 0), 0);
@@ -16535,15 +18434,15 @@ async function handleSubconDcInSave(req, res) {
   const isNew = Boolean(body.isNew);
   let dcId = Number(body.dcId || 0);
   const dcNo = String(body.dcNo || "").trim();
-  const dcDate = body.dcDate || new Date().toISOString().slice(0, 10);
-  const grnDate = body.grnDate || new Date().toISOString();
+  const dcDate = parseDateOrNull(body.dcDate) || new Date().toISOString().slice(0, 10);
+  const grnDate = parseTimestampOrNow(body.grnDate);
   const suppId = Number(body.suppId || 0);
   const storeId = Number(body.storeId || 0);
   const costCntrId = Number(body.costCntrId || 0) || null;
   const poNo = String(body.poNo || "").trim();
-  const poDate = body.poDate || null;
+  const poDate = parseDateOrNull(body.poDate);
   const refDcNo = String(body.refDcNo || "").trim();
-  const refDcDate = body.refDcDate || null;
+  const refDcDate = parseDateOrNull(body.refDcDate);
   const dcSigned = Boolean(body.dcSigned);
   const transport = String(body.transport || "").trim();
   const vehicleNo = String(body.vehicleNo || "").trim();
@@ -17725,7 +19624,7 @@ async function handleSubconScnSave(req, res) {
       }
     }
 
-    const scnDate = body.scnSubConDate ? new Date(body.scnSubConDate) : new Date();
+    const scnDate = parseDateOrNull(body.scnSubConDate) || new Date().toISOString().slice(0, 10);
     const prepBy = String(body.preparedBy || "").trim();
     const remAny = String(body.remarks || "").trim();
     const costCntrId = Number(body.costCntrId) || Number(grn.costcntrid) || null;
@@ -18420,8 +20319,8 @@ async function handleSubconInvoiceSave(req, res) {
   try {
     await client.query("BEGIN");
 
-    const invDate = body.invDate ? body.invDate : new Date().toISOString().split("T")[0];
-    const recDate = body.recDate ? body.recDate : new Date().toISOString().split("T")[0];
+    const invDate = parseDateOrNull(body.invDate) || new Date().toISOString().split("T")[0];
+    const recDate = parseDateOrNull(body.recDate) || new Date().toISOString().split("T")[0];
     const invDateT = invDate.split("-").reverse().join("-");
     const packForwd = Number(body.packForwd || 0);
     const isGst = (body.taxRegime === "GST" || body.gstRate !== undefined);
@@ -18963,6 +20862,70 @@ async function handlePaymentsPartyBalance(req, res, url) {
   return sendJson(res, 200, { advanceBalance, pendingBalance });
 }
 
+async function restorePaymentBillBalances(client, session, r) {
+  if (!r.track_bill) return;
+  const tokens = String(r.track_bill).split(",").map(s => s.trim()).filter(Boolean);
+  if (!tokens.length) return;
+
+  for (const token of tokens) {
+    const parts = token.split(":");
+    const billNo = parts[0].trim();
+    if (!billNo) continue;
+    const hasAlloc = parts.length > 1 && !isNaN(Number(parts[1])) && Number(parts[1]) > 0;
+    const alloc = hasAlloc
+      ? Number(parts[1])
+      : (tokens.length === 1 ? Number(r.amount || 0) : Number(r.amount || 0) / tokens.length);
+
+    if (r.code === "Purchase") {
+      await client.query(
+        `UPDATE purchase
+         SET balance = LEAST(totval, balance + $1)
+         WHERE factory_id = $2 AND year_label = $3 AND invno = $4`,
+        [alloc, session.factory_id, session.year_label, billNo]
+      );
+    } else if (r.code === "SubContract") {
+      await client.query(
+        `UPDATE dcsubconincoming
+         SET balance = LEAST(totval, balance + $1)
+         WHERE factory_id = $2 AND year_label = $3 AND invno = $4`,
+        [alloc, session.factory_id, session.year_label, billNo]
+      );
+    }
+  }
+}
+
+async function restoreReceiptBillBalances(client, session, r) {
+  if (!r.track_bill) return;
+  const tokens = String(r.track_bill).split(",").map(s => s.trim()).filter(Boolean);
+  if (!tokens.length) return;
+
+  for (const token of tokens) {
+    const parts = token.split(":");
+    const billNo = parts[0].trim();
+    if (!billNo) continue;
+    const hasAlloc = parts.length > 1 && !isNaN(Number(parts[1])) && Number(parts[1]) > 0;
+    const alloc = hasAlloc
+      ? Number(parts[1])
+      : (tokens.length === 1 ? Number(r.amount || 0) : Number(r.amount || 0) / tokens.length);
+
+    if (r.code === "Sales") {
+      await client.query(
+        `UPDATE dcinv
+         SET balance = LEAST(totval, balance + $1)
+         WHERE factory_id = $2 AND year_label = $3 AND (dcno = $4 OR invno = $4)`,
+        [alloc, session.factory_id, session.year_label, billNo]
+      );
+    } else if (r.code === "Labour") {
+      await client.query(
+        `UPDATE dcoutgoinginv
+         SET balance = LEAST(totval, balance + $1)
+         WHERE factory_id = $2 AND year_label = $3 AND (dcno = $4 OR invno = $4)`,
+        [alloc, session.factory_id, session.year_label, billNo]
+      );
+    }
+  }
+}
+
 async function handlePaymentsSave(req, res) {
   const session = await openSession(req);
   if (!session) return sendJson(res, 401, { error: "Sign in first." });
@@ -19048,6 +21011,11 @@ async function handlePaymentsSave(req, res) {
          WHERE factory_id = $1 AND year_label = $2 AND p_r_a = $3 AND is_expense = true`,
         [session.factory_id, session.year_label, finalPRA]
       );
+      for (const r of oldBillsQ.rows) {
+        if (r.p_r_a_type === "Against Bill" && r.track_bill) {
+          await restorePaymentBillBalances(client, session, r);
+        }
+      }
       // Delete old ledger entries for this voucher
       await client.query(
         `DELETE FROM fund_trans
@@ -19067,7 +21035,7 @@ async function handlePaymentsSave(req, res) {
         const billId = Number(bill.billId || 0);
         const alloc = Number(bill.amountPaid || bill.allocAmt || 0);
         if (alloc > 0 && billId > 0) {
-          billNos.push(bill.billNo);
+          billNos.push(alloc > 0 ? `${bill.billNo}:${alloc}` : bill.billNo);
           if (expenseType === "Purchase") {
             await client.query(
               `UPDATE purchase
@@ -19178,22 +21146,7 @@ async function handlePaymentsDelete(req, res) {
 
     for (const r of ftQ.rows) {
       if (r.p_r_a_type === "Against Bill" && r.track_bill) {
-        const invNos = r.track_bill.split(",").map(s => s.trim()).filter(Boolean);
-        if (r.code === "Purchase") {
-          await client.query(
-            `UPDATE purchase
-             SET balance = LEAST(totval, balance + $1)
-             WHERE factory_id = $2 AND year_label = $3 AND invno = ANY($4::text[])`,
-            [r.amount, session.factory_id, session.year_label, invNos]
-          );
-        } else if (r.code === "SubContract") {
-          await client.query(
-            `UPDATE dcsubconincoming
-             SET balance = LEAST(totval, balance + $1)
-             WHERE factory_id = $2 AND year_label = $3 AND invno = ANY($4::text[])`,
-            [r.amount, session.factory_id, session.year_label, invNos]
-          );
-        }
+        await restorePaymentBillBalances(client, session, r);
       }
     }
 
@@ -19445,43 +21398,53 @@ async function receiptsBundle(session, targetNo = 0) {
 
   const billLines = [];
   if (header.p_r_a_type === "Against Bill" && header.track_bill) {
-    const invNos = header.track_bill.split(",").map(s => s.trim()).filter(Boolean);
+    const rawTokens = header.track_bill.split(",").map(s => s.trim()).filter(Boolean);
+    const invNos = rawTokens.map(s => s.split(":")[0].trim()).filter(Boolean);
+    const allocMap = {};
+    for (const token of rawTokens) {
+      const p = token.split(":");
+      if (p[0] && p[1] && !isNaN(Number(p[1]))) {
+        allocMap[p[0].trim()] = Number(p[1]);
+      }
+    }
     if (header.code === "Sales") {
       const bQ = await pool.query(
-        `SELECT dcinvid AS "billId", dcno AS "billNo", to_char(dcdate, 'YYYY-MM-DD') AS "billDate",
+        `SELECT dcinvid AS "billId", COALESCE(NULLIF(invno, ''), dcno) AS "billNo", to_char(COALESCE(invdate, dcdate), 'YYYY-MM-DD') AS "billDate",
                 totval AS "billAmount", balance AS "pendingBalance"
          FROM dcinv
-         WHERE factory_id = $1 AND year_label = $2 AND custid = $3 AND dcno = ANY($4::text[])
+         WHERE factory_id = $1 AND year_label = $2 AND custid = $3 AND (dcno = ANY($4::text[]) OR invno = ANY($4::text[]))
          ORDER BY dcinvid ASC`,
         [session.factory_id, session.year_label, header.exp_inc_id, invNos]
       );
       for (const row of bQ.rows) {
+        const itemAlloc = allocMap[row.billNo] !== undefined ? allocMap[row.billNo] : (bQ.rows.length === 1 ? header.amount : header.amount / bQ.rows.length);
         billLines.push({
           billId: row.billId,
           billNo: row.billNo,
           billDate: row.billDate,
           billAmount: row.billAmount,
           pendingBalance: row.pendingBalance,
-          amountReceived: header.amount
+          amountReceived: itemAlloc
         });
       }
     } else if (header.code === "Labour") {
       const bQ = await pool.query(
-        `SELECT id AS "billId", dcno AS "billNo", to_char(dcdate, 'YYYY-MM-DD') AS "billDate",
+        `SELECT id AS "billId", COALESCE(NULLIF(invno, ''), dcno) AS "billNo", to_char(COALESCE(invdate, dcdate), 'YYYY-MM-DD') AS "billDate",
                 totval AS "billAmount", balance AS "pendingBalance"
          FROM dcoutgoinginv
-         WHERE factory_id = $1 AND year_label = $2 AND custid = $3 AND dcno = ANY($4::text[])
+         WHERE factory_id = $1 AND year_label = $2 AND custid = $3 AND (dcno = ANY($4::text[]) OR invno = ANY($4::text[]))
          ORDER BY id ASC`,
         [session.factory_id, session.year_label, header.exp_inc_id, invNos]
       );
       for (const row of bQ.rows) {
+        const itemAlloc = allocMap[row.billNo] !== undefined ? allocMap[row.billNo] : (bQ.rows.length === 1 ? header.amount : header.amount / bQ.rows.length);
         billLines.push({
           billId: row.billId,
           billNo: row.billNo,
           billDate: row.billDate,
           billAmount: row.billAmount,
           pendingBalance: row.pendingBalance,
-          amountReceived: header.amount
+          amountReceived: itemAlloc
         });
       }
     }
@@ -19740,22 +21703,7 @@ async function handleReceiptsSave(req, res) {
       );
       for (const r of existingFt.rows) {
         if (r.p_r_a_type === "Against Bill" && r.track_bill) {
-          const invNos = r.track_bill.split(",").map(s => s.trim()).filter(Boolean);
-          if (r.code === "Sales") {
-            await client.query(
-              `UPDATE dcinv
-               SET balance = LEAST(totval, balance + $1)
-               WHERE factory_id = $2 AND year_label = $3 AND dcno = ANY($4::text[])`,
-              [r.amount, session.factory_id, session.year_label, invNos]
-            );
-          } else if (r.code === "Labour") {
-            await client.query(
-              `UPDATE dcoutgoinginv
-               SET balance = LEAST(totval, balance + $1)
-               WHERE factory_id = $2 AND year_label = $3 AND dcno = ANY($4::text[])`,
-              [r.amount, session.factory_id, session.year_label, invNos]
-            );
-          }
+          await restoreReceiptBillBalances(client, session, r);
         }
       }
       await client.query(
@@ -19784,7 +21732,7 @@ async function handleReceiptsSave(req, res) {
         const billId = Number(bill.billId || 0);
         const alloc = Number(bill.amountReceived || bill.allocAmt || bill.amountPaid || 0);
         if (alloc > 0 && billId > 0) {
-          billNos.push(bill.billNo);
+          billNos.push(alloc > 0 ? `${bill.billNo}:${alloc}` : bill.billNo);
           if (incomeType === "Sales") {
             await client.query(
               `UPDATE dcinv
@@ -19895,22 +21843,7 @@ async function handleReceiptsDelete(req, res) {
 
     for (const r of ftQ.rows) {
       if (r.p_r_a_type === "Against Bill" && r.track_bill) {
-        const invNos = r.track_bill.split(",").map(s => s.trim()).filter(Boolean);
-        if (r.code === "Sales") {
-          await client.query(
-            `UPDATE dcinv
-             SET balance = LEAST(totval, balance + $1)
-             WHERE factory_id = $2 AND year_label = $3 AND dcno = ANY($4::text[])`,
-            [r.amount, session.factory_id, session.year_label, invNos]
-          );
-        } else if (r.code === "Labour") {
-          await client.query(
-            `UPDATE dcoutgoinginv
-             SET balance = LEAST(totval, balance + $1)
-             WHERE factory_id = $2 AND year_label = $3 AND dcno = ANY($4::text[])`,
-            [r.amount, session.factory_id, session.year_label, invNos]
-          );
-        }
+        await restoreReceiptBillBalances(client, session, r);
       }
     }
 
@@ -20566,7 +22499,7 @@ async function handleAdvAdjustParties(req, res, url) {
       parties = q.rows;
     } else {
       const q = await pool.query(
-        `SELECT id, exp_name AS name FROM expense WHERE factory_id = $1 AND year_label = $2 ORDER BY exp_name`,
+        `SELECT expense_code AS id, expense_name AS name FROM expense WHERE factory_id = $1 AND year_label = $2 ORDER BY expense_name`,
         [session.factory_id, session.year_label]
       );
       parties = q.rows;
@@ -20745,6 +22678,77 @@ async function handleAdvAdjustGet(req, res, url) {
   return sendJson(res, 200, await advAdjustBundle(session, targetId));
 }
 
+async function restoreAdvanceBalances(client, { factoryId, yearLabel, isExpense, partyName, expIncId, amountToRestore }) {
+  let remToRestore = Number(amountToRestore || 0);
+  if (remToRestore <= 0) return;
+
+  const advQ = await client.query(
+    `SELECT id, amount, COALESCE(NULLIF(adv_amount, 0), amount) AS orig_adv,
+            COALESCE(adv_balance, 0) AS cur_adv_bal, COALESCE(amt_bal, 0) AS cur_amt_bal
+     FROM fund_trans
+     WHERE factory_id = $1 AND year_label = $2 AND is_expense = $3
+       AND (party_name = $4 OR (exp_inc_id = $5 AND exp_inc_id > 0))
+       AND p_r_a_type = 'Advance'
+     ORDER BY dates DESC, fund_trans_id DESC FOR UPDATE`,
+    [factoryId, yearLabel, isExpense, partyName, expIncId || 0]
+  );
+
+  for (const adv of advQ.rows) {
+    if (remToRestore <= 0) break;
+    const maxCapacity = Number(adv.orig_adv || adv.amount || 0);
+    const curBal = Math.max(Number(adv.cur_adv_bal), Number(adv.cur_amt_bal));
+    const headroom = Math.max(0, maxCapacity - curBal);
+    if (headroom <= 0) continue;
+
+    const restore = Math.min(headroom, remToRestore);
+    await client.query(
+      `UPDATE fund_trans
+       SET amt_bal = LEAST($1::float8, amt_bal + $2),
+           adv_balance = LEAST($1::float8, COALESCE(adv_balance, amt_bal) + $2)
+       WHERE id = $3`,
+      [maxCapacity, restore, adv.id]
+    );
+    remToRestore -= restore;
+  }
+}
+
+async function restoreAdvanceBillBalances(client, { factoryId, yearLabel, trackBill, isExpense, type }) {
+  if (!trackBill || typeof trackBill !== "string" || !trackBill.trim()) return;
+  const tokens = trackBill.split(",").map(t => t.trim()).filter(Boolean);
+  for (const tok of tokens) {
+    const parts = tok.split(":");
+    const billNo = parts[0].trim();
+    const alloc = parts[1] ? Number(parts[1]) : 0;
+    if (!billNo) continue;
+
+    if (!isExpense) {
+      if (alloc > 0) {
+        await client.query(
+          `UPDATE dcinv SET balance = LEAST(totval, balance + $1)
+           WHERE factory_id = $2 AND year_label = $3 AND (invno = $4 OR dcno = $4)`,
+          [alloc, factoryId, yearLabel, billNo]
+        );
+      }
+    } else if (type === "Purchase") {
+      if (alloc > 0) {
+        await client.query(
+          `UPDATE purchase SET balance = LEAST(totval, balance + $1)
+           WHERE factory_id = $2 AND year_label = $3 AND (invno = $4 OR dcno = $4)`,
+          [alloc, factoryId, yearLabel, billNo]
+        );
+      }
+    } else if (type === "SubContract") {
+      if (alloc > 0) {
+        await client.query(
+          `UPDATE dcsubconincoming SET balance = LEAST(totval, balance + $1)
+           WHERE factory_id = $2 AND year_label = $3 AND (dcno = $4 OR invno = $4)`,
+          [alloc, factoryId, yearLabel, billNo]
+        );
+      }
+    }
+  }
+}
+
 async function handleAdvAdjustSave(req, res) {
   const session = await openSession(req);
   if (!session) return sendJson(res, 401, { error: "Sign in first." });
@@ -20818,13 +22822,26 @@ async function handleAdvAdjustSave(req, res) {
         const oldAmt = Number(oldRec.rows[0].amount || 0);
         const oldParty = oldRec.rows[0].party_name;
         const oldIsExp = oldRec.rows[0].is_expense;
+        const oldExpIncId = oldRec.rows[0].exp_inc_id;
+        const oldTrackBill = oldRec.rows[0].track_bill;
+        const oldCode = oldRec.rows[0].code;
 
-        await client.query(
-          `UPDATE fund_trans
-           SET amt_bal = amt_bal + $1, adv_balance = adv_balance + $1
-           WHERE factory_id = $2 AND year_label = $3 AND is_expense = $4 AND party_name = $5 AND p_r_a_type = 'Advance'`,
-          [oldAmt, session.factory_id, session.year_label, oldIsExp, oldParty]
-        );
+        await restoreAdvanceBalances(client, {
+          factoryId: session.factory_id,
+          yearLabel: session.year_label,
+          isExpense: oldIsExp,
+          partyName: oldParty,
+          expIncId: oldExpIncId,
+          amountToRestore: oldAmt
+        });
+
+        await restoreAdvanceBillBalances(client, {
+          factoryId: session.factory_id,
+          yearLabel: session.year_label,
+          trackBill: oldTrackBill,
+          isExpense: oldIsExp,
+          type: oldCode
+        });
 
         await client.query(
           `DELETE FROM fund_trans WHERE factory_id = $1 AND year_label = $2 AND p_r_a = 4 AND fund_trans_id = $3`,
@@ -20852,7 +22869,7 @@ async function handleAdvAdjustSave(req, res) {
        WHERE factory_id = $1 AND year_label = $2 AND is_expense = $3
          AND (party_name = $4 OR (exp_inc_id = $5 AND exp_inc_id > 0))
          AND (amt_bal > 0 OR adv_balance > 0)
-       ORDER BY dates ASC, fund_trans_id ASC`,
+       ORDER BY dates ASC, fund_trans_id ASC FOR UPDATE`,
       [session.factory_id, session.year_label, isExpense, partyName, expIncId]
     );
 
@@ -20877,7 +22894,7 @@ async function handleAdvAdjustSave(req, res) {
         const openSales = await client.query(
           `SELECT invid, invno, balance FROM dcinv
            WHERE factory_id = $1 AND year_label = $2 AND (custid = $3 OR custname = $4) AND balance > 0
-           ORDER BY invid ASC`,
+           ORDER BY invid ASC FOR UPDATE`,
           [session.factory_id, session.year_label, expIncId, partyName]
         );
         const settledNos = [];
@@ -20888,7 +22905,7 @@ async function handleAdvAdjustSave(req, res) {
             `UPDATE dcinv SET balance = GREATEST(0, balance - $1) WHERE invid = $2`,
             [alloc, bill.invid]
           );
-          settledNos.push(bill.invno);
+          settledNos.push(bill.invno + ":" + alloc);
           remBillAlloc -= alloc;
         }
         trackBillStr = settledNos.join(", ");
@@ -20896,7 +22913,7 @@ async function handleAdvAdjustSave(req, res) {
         const openPurch = await client.query(
           `SELECT purchid, inv_no, balance FROM purchase
            WHERE factory_id = $1 AND year_label = $2 AND (vendor_code = $3 OR vendor_name = $4) AND balance > 0
-           ORDER BY purchid ASC`,
+           ORDER BY purchid ASC FOR UPDATE`,
           [session.factory_id, session.year_label, expIncId, partyName]
         );
         const settledNos = [];
@@ -20907,7 +22924,7 @@ async function handleAdvAdjustSave(req, res) {
             `UPDATE purchase SET balance = GREATEST(0, balance - $1) WHERE purchid = $2`,
             [alloc, bill.purchid]
           );
-          settledNos.push(bill.inv_no);
+          settledNos.push(bill.inv_no + ":" + alloc);
           remBillAlloc -= alloc;
         }
         trackBillStr = settledNos.join(", ");
@@ -20934,7 +22951,7 @@ async function handleAdvAdjustSave(req, res) {
               [bAlloc, bId]
             );
           }
-          settledNos.push(sb.billNo);
+          settledNos.push(sb.billNo + ":" + bAlloc);
         }
       }
       trackBillStr = settledNos.join(", ");
@@ -20980,6 +22997,17 @@ async function handleAdvAdjustSave(req, res) {
     );
 
     await client.query("COMMIT");
+    await recordAuditLog(pool, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      userCode: session.user_code,
+      username: session.username,
+      action: "ADVANCE_ADJUSTMENT",
+      module: "ACCOUNTS_FINANCE",
+      recordId: String(adjNo),
+      details: { adjNo, partyName, isExpense, amount, method, bills: trackBillStr },
+      severity: "INFO"
+    });
 
     const bundle = await advAdjustBundle(session, adjNo);
     return sendJson(res, 200, {
@@ -21022,12 +23050,22 @@ async function handleAdvAdjustDelete(req, res) {
     const row = recQ.rows[0];
     const amount = Number(row.amount || 0);
 
-    await client.query(
-      `UPDATE fund_trans
-       SET amt_bal = amt_bal + $1, adv_balance = adv_balance + $1
-       WHERE factory_id = $2 AND year_label = $3 AND is_expense = $4 AND party_name = $5 AND p_r_a_type = 'Advance'`,
-      [amount, session.factory_id, session.year_label, row.is_expense, row.party_name]
-    );
+    await restoreAdvanceBalances(client, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      isExpense: row.is_expense,
+      partyName: row.party_name,
+      expIncId: row.exp_inc_id,
+      amountToRestore: amount
+    });
+
+    await restoreAdvanceBillBalances(client, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      trackBill: row.track_bill,
+      isExpense: row.is_expense,
+      type: row.code
+    });
 
     await client.query(
       `DELETE FROM fund_trans WHERE factory_id = $1 AND year_label = $2 AND p_r_a = 4 AND fund_trans_id = $3`,
@@ -21059,6 +23097,536 @@ async function handleAdvAdjustDelete(req, res) {
     await client.query("ROLLBACK");
     console.error("handleAdvAdjustDelete error:", err);
     return sendJson(res, 500, { error: err.message || "Failed to delete advance adjustment." });
+  } finally {
+    client.release();
+  }
+}
+
+/* ==========================================================================
+   CASH FLOW & TREASURY SUITE — MODERN DASHBOARD, PASSBOOK & BATCH ENGINE
+   ========================================================================== */
+
+async function handleCashflowOverview(req, res, url) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  const balances = await getFundTransBalances(session.factory_id, session.year_label);
+
+  const now = new Date();
+  const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split("T")[0];
+
+  const mtdInQ = await pool.query(
+    `SELECT COALESCE(SUM(amount), 0) AS total
+     FROM fund_trans
+     WHERE factory_id = $1 AND year_label = $2 AND status_c = true AND is_expense = false AND datet >= $3`,
+    [session.factory_id, session.year_label, startOfMonth]
+  );
+  const mtdOutQ = await pool.query(
+    `SELECT COALESCE(SUM(amount), 0) AS total
+     FROM fund_trans
+     WHERE factory_id = $1 AND year_label = $2 AND status_c = true AND is_expense = true AND datet >= $3`,
+    [session.factory_id, session.year_label, startOfMonth]
+  );
+
+  const mtdIn = Number(mtdInQ.rows[0]?.total || 0);
+  const mtdOut = Number(mtdOutQ.rows[0]?.total || 0);
+
+  const sixMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 5, 1).toISOString().split("T")[0];
+  const monthlyQ = await pool.query(
+    `SELECT TO_CHAR(dates, 'Mon YYYY') as month_label,
+            DATE_TRUNC('month', dates) as m_date,
+            COALESCE(SUM(CASE WHEN is_expense = false THEN amount ELSE 0 END), 0) as inflows,
+            COALESCE(SUM(CASE WHEN is_expense = true THEN amount ELSE 0 END), 0) as outflows
+     FROM fund_trans
+     WHERE factory_id = $1 AND year_label = $2 AND status_c = true AND datet >= $3
+     GROUP BY DATE_TRUNC('month', dates), TO_CHAR(dates, 'Mon YYYY')
+     ORDER BY m_date ASC`,
+    [session.factory_id, session.year_label, sixMonthsAgo]
+  );
+
+  const expCatQ = await pool.query(
+    `SELECT party_name as category, COALESCE(SUM(amount), 0) as total
+     FROM fund_trans
+     WHERE factory_id = $1 AND year_label = $2 AND status_c = true AND is_expense = true AND code = 'Expense'
+     GROUP BY party_name
+     ORDER BY total DESC LIMIT 6`,
+    [session.factory_id, session.year_label]
+  );
+
+  const recentQ = await pool.query(
+    `SELECT fund_trans_id, p_r_a, datet, is_expense, code, party_name, p_r_a_src_dst, amount, ch_no, bank_name, description
+     FROM fund_trans
+     WHERE factory_id = $1 AND year_label = $2 AND status_c = true
+     ORDER BY dates DESC, fund_trans_id DESC LIMIT 10`,
+    [session.factory_id, session.year_label]
+  );
+
+  const totalBankBal = (balances.banks || []).reduce((acc, b) => acc + Number(b.balance || 0), 0);
+  const totalLiquid = Number(balances.cashBalance || 0) + totalBankBal;
+
+  return sendJson(res, 200, {
+    cashBalance: balances.cashBalance,
+    banks: balances.banks,
+    totalLiquid,
+    mtd: {
+      inflows: mtdIn,
+      outflows: mtdOut,
+      net: mtdIn - mtdOut
+    },
+    monthlyTrend: monthlyQ.rows.map(r => ({
+      month: r.month_label,
+      inflows: Number(r.inflows),
+      outflows: Number(r.outflows),
+      net: Number(r.inflows) - Number(r.outflows)
+    })),
+    expenseCategories: expCatQ.rows.map(r => ({
+      category: r.category || "General Expense",
+      total: Number(r.total)
+    })),
+    recent: recentQ.rows.map(r => ({
+      id: r.fund_trans_id,
+      voucherNo: r.p_r_a,
+      date: r.datet,
+      isExpense: r.is_expense,
+      type: r.is_expense ? "Payment" : "Receipt",
+      code: r.code,
+      party: r.party_name,
+      account: r.p_r_a_src_dst === "Bank" ? (r.bank_name || "Bank") : "Cash",
+      amount: Number(r.amount),
+      refNo: r.ch_no,
+      description: r.description
+    }))
+  });
+}
+
+async function handleCashflowBook(req, res, url) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  const now = new Date();
+  const defaultFrom = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split("T")[0];
+  const fromDate = url.searchParams.get("from") || defaultFrom;
+  const toDate = url.searchParams.get("to") || now.toISOString().split("T")[0];
+  const account = url.searchParams.get("account") || "all";
+
+  let openingBalance = 0;
+  if (account === "all" || account === "cash") {
+    const miscQ = await pool.query(
+      "SELECT COALESCE(open_bal, 0) AS open_bal FROM misc WHERE factory_id = $1 AND year_label = $2 LIMIT 1",
+      [session.factory_id, session.year_label]
+    );
+    let cashOp = Number(miscQ.rows[0]?.open_bal || 0);
+    const priorCashQ = await pool.query(
+      `SELECT COALESCE(SUM(CASE WHEN is_expense = false THEN amount ELSE -amount END), 0) AS net
+       FROM fund_trans
+       WHERE factory_id = $1 AND year_label = $2 AND status_c = true AND p_r_a_src_dst = 'Cash' AND datet < $3`,
+      [session.factory_id, session.year_label, fromDate]
+    );
+    cashOp += Number(priorCashQ.rows[0]?.net || 0);
+    openingBalance += cashOp;
+  }
+
+  if (account === "all" || account !== "cash") {
+    let bankFilter = "";
+    const params = [session.factory_id, session.year_label, fromDate];
+    if (account !== "all") {
+      params.push(Number(account));
+      bankFilter = "AND b.bank_id = $4";
+    }
+
+    const bankOpQ = await pool.query(
+      `SELECT COALESCE(SUM(b.bank_op_bal), 0) as op_bal
+       FROM bank b
+       WHERE b.factory_id = $1 AND b.year_label = $2 ${bankFilter}`,
+      account === "all" ? [session.factory_id, session.year_label] : [session.factory_id, session.year_label, Number(account)]
+    );
+    let bOp = Number(bankOpQ.rows[0]?.op_bal || 0);
+
+    const priorBankQ = await pool.query(
+      `SELECT COALESCE(SUM(dept_amt - draw_amt), 0) AS net
+       FROM bank_trans
+       WHERE factory_id = $1 AND year_label = $2 AND status_c = true AND datet < $3
+       ${account !== "all" ? "AND bank_id = $4" : ""}`,
+      params
+    );
+    bOp += Number(priorBankQ.rows[0]?.net || 0);
+    if (account !== "cash" && account !== "all") {
+      openingBalance = bOp;
+    } else if (account === "all") {
+      openingBalance += bOp;
+    }
+  }
+
+  let queryText = "";
+  let queryParams = [];
+
+  if (account === "cash") {
+    queryText = `
+      SELECT fund_trans_id AS id, p_r_a AS voucher_no, datet AS date, is_expense,
+             code, party_name, p_r_a_src_dst, amount, ch_no, description
+      FROM fund_trans
+      WHERE factory_id = $1 AND year_label = $2 AND status_c = true AND p_r_a_src_dst = 'Cash'
+        AND datet >= $3 AND datet <= $4
+      ORDER BY datet ASC, fund_trans_id ASC`;
+    queryParams = [session.factory_id, session.year_label, fromDate, toDate];
+  } else if (account !== "all") {
+    queryText = `
+      SELECT trans_id AS id, p_r_a AS voucher_no, datet AS date,
+             (dept_amt > 0) AS is_receipt,
+             draw_amt, dept_amt, ch_no, descr AS description, bank_id
+      FROM bank_trans
+      WHERE factory_id = $1 AND year_label = $2 AND status_c = true AND bank_id = $3
+        AND datet >= $4 AND datet <= $5
+      ORDER BY datet ASC, trans_id ASC`;
+    queryParams = [session.factory_id, session.year_label, Number(account), fromDate, toDate];
+  } else {
+    queryText = `
+      SELECT fund_trans_id AS id, p_r_a AS voucher_no, datet AS date, is_expense,
+             code, party_name, p_r_a_src_dst, bank_name, amount, ch_no, description
+      FROM fund_trans
+      WHERE factory_id = $1 AND year_label = $2 AND status_c = true
+        AND datet >= $3 AND datet <= $4
+      ORDER BY datet ASC, fund_trans_id ASC`;
+    queryParams = [session.factory_id, session.year_label, fromDate, toDate];
+  }
+
+  const entriesQ = await pool.query(queryText, queryParams);
+
+  let running = openingBalance;
+  let totalInflow = 0;
+  let totalOutflow = 0;
+
+  const entries = entriesQ.rows.map(row => {
+    let inflow = 0;
+    let outflow = 0;
+    let party = row.party_name || "";
+    let accountName = "Cash";
+    let type = "";
+
+    if (account !== "cash" && account !== "all") {
+      inflow = Number(row.dept_amt || 0);
+      outflow = Number(row.draw_amt || 0);
+      party = row.description || "Bank Entry";
+      accountName = "Bank Account";
+      type = inflow > 0 ? "Receipt / Deposit" : "Payment / Withdrawal";
+    } else {
+      if (row.is_expense) {
+        outflow = Number(row.amount || 0);
+        type = "Payment";
+      } else {
+        inflow = Number(row.amount || 0);
+        type = "Receipt";
+      }
+      accountName = row.p_r_a_src_dst === "Bank" ? (row.bank_name || "Bank") : "Cash";
+    }
+
+    running = running + inflow - outflow;
+    totalInflow += inflow;
+    totalOutflow += outflow;
+
+    return {
+      id: row.id,
+      voucherNo: row.voucher_no || "-",
+      date: row.date,
+      type,
+      account: accountName,
+      party,
+      code: row.code || "",
+      refNo: row.ch_no || "",
+      inflow,
+      outflow,
+      runningBalance: running,
+      narration: row.description || ""
+    };
+  });
+
+  return sendJson(res, 200, {
+    from: fromDate,
+    to: toDate,
+    account,
+    openingBalance,
+    totalInflow,
+    totalOutflow,
+    closingBalance: running,
+    entries
+  });
+}
+
+async function handleCashflowForecast(req, res, url) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  const balances = await getFundTransBalances(session.factory_id, session.year_label);
+  const totalBankBal = (balances.banks || []).reduce((acc, b) => acc + Number(b.balance || 0), 0);
+  const startingLiquid = Number(balances.cashBalance || 0) + totalBankBal;
+
+  const recQ = await pool.query(
+    `SELECT dcinvid AS id, dcno AS inv_no, to_char(dcdate, 'YYYY-MM-DD') AS inv_date, custid AS party_id, balance AS pending
+     FROM dcinv
+     WHERE factory_id = $1 AND year_label = $2 AND balance > 0 AND dcno IS NOT NULL AND dcno <> ''
+     ORDER BY dcinvid ASC`,
+    [session.factory_id, session.year_label]
+  );
+
+  const payPurchQ = await pool.query(
+    `SELECT purchid AS id, invno AS inv_no, to_char(invdate, 'YYYY-MM-DD') AS inv_date, vendor_code AS party_id, balance AS pending
+     FROM purchase
+     WHERE factory_id = $1 AND year_label = $2 AND balance > 0 AND invno IS NOT NULL AND invno <> '' AND invno <> 'Nil'
+     ORDER BY purchid ASC`,
+    [session.factory_id, session.year_label]
+  );
+
+  const paySubQ = await pool.query(
+    `SELECT dcid AS id, invno AS inv_no, to_char(invdate, 'YYYY-MM-DD') AS inv_date, suppid AS party_id, balance AS pending
+     FROM dcsubconincoming
+     WHERE factory_id = $1 AND year_label = $2 AND balance > 0 AND invno IS NOT NULL AND invno <> '' AND invno <> 'Nil'
+     ORDER BY dcid ASC`,
+    [session.factory_id, session.year_label]
+  );
+
+  let totalRec = 0;
+  let totalPay = 0;
+  const buckets = {
+    week1: { rec: 0, pay: 0, label: "Next 7 Days" },
+    week2: { rec: 0, pay: 0, label: "8 - 15 Days" },
+    week3: { rec: 0, pay: 0, label: "16 - 30 Days" },
+    later: { rec: 0, pay: 0, label: "30+ Days" }
+  };
+
+  const now = new Date();
+
+  function bucketForDate(dStr) {
+    if (!dStr) return "week1";
+    const d = new Date(dStr);
+    const diffDays = Math.round((d.getTime() - now.getTime()) / (1000 * 3600 * 24));
+    if (diffDays <= 7) return "week1";
+    if (diffDays <= 15) return "week2";
+    if (diffDays <= 30) return "week3";
+    return "later";
+  }
+
+  for (const r of recQ.rows) {
+    const amt = Number(r.pending || 0);
+    totalRec += amt;
+    const b = bucketForDate(r.inv_date);
+    buckets[b].rec += amt;
+  }
+
+  for (const p of payPurchQ.rows) {
+    const amt = Number(p.pending || 0);
+    totalPay += amt;
+    const b = bucketForDate(p.inv_date);
+    buckets[b].pay += amt;
+  }
+
+  for (const s of paySubQ.rows) {
+    const amt = Number(s.pending || 0);
+    totalPay += amt;
+    const b = bucketForDate(s.inv_date);
+    buckets[b].pay += amt;
+  }
+
+  return sendJson(res, 200, {
+    startingLiquid,
+    totalReceivables: totalRec,
+    totalPayables: totalPay,
+    projectedNet: startingLiquid + totalRec - totalPay,
+    buckets
+  });
+}
+
+async function handleCashflowParties(req, res, url) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  const [custQ, vendQ, suppQ, expQ, bankQ] = await Promise.all([
+    pool.query(`SELECT cust_id AS id, cust_name AS name, 'Customer' AS type FROM customer WHERE factory_id = $1 AND year_label = $2 ORDER BY cust_name`, [session.factory_id, session.year_label]),
+    pool.query(`SELECT vendor_code AS id, vendor_name AS name, 'Vendor' AS type FROM vendor WHERE factory_id = $1 AND year_label = $2 ORDER BY vendor_name`, [session.factory_id, session.year_label]),
+    pool.query(`SELECT supp_id AS id, supp_name AS name, 'Sub-Contractor' AS type FROM supplier WHERE factory_id = $1 AND year_label = $2 ORDER BY supp_name`, [session.factory_id, session.year_label]),
+    pool.query(`SELECT expense_code AS id, expense_name AS name, 'Expense' AS type FROM expense WHERE factory_id = $1 AND year_label = $2 ORDER BY expense_name`, [session.factory_id, session.year_label]),
+    pool.query(`SELECT bank_id AS id, bank_name AS name, 'Bank' AS type FROM bank WHERE factory_id = $1 AND year_label = $2 ORDER BY bank_name`, [session.factory_id, session.year_label])
+  ]);
+
+  return sendJson(res, 200, {
+    parties: [
+      ...custQ.rows,
+      ...vendQ.rows,
+      ...suppQ.rows,
+      ...expQ.rows
+    ],
+    banks: bankQ.rows
+  });
+}
+
+async function handleCashflowBatchSave(req, res) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  const body = await readBody(req);
+  const entries = Array.isArray(body.entries) ? body.entries : [];
+  if (entries.length === 0) return sendJson(res, 400, { error: "No entries to save." });
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const savedVouchers = [];
+
+    for (const e of entries) {
+      const type = String(e.type || "Payment");
+      const date = String(e.date || new Date().toISOString().split("T")[0]);
+      const amount = Number(e.amount || 0);
+      if (amount <= 0) continue;
+
+      const isBank = e.accountType === "Bank";
+      const bankId = isBank ? Number(e.bankId || 0) : null;
+      let bankName = "";
+      if (isBank && bankId) {
+        const bQ = await client.query("SELECT bank_name FROM bank WHERE factory_id = $1 AND year_label = $2 AND bank_id = $3", [session.factory_id, session.year_label, bankId]);
+        bankName = bQ.rows[0]?.bank_name || "";
+      }
+
+      const partyType = String(e.partyType || "Vendor");
+      const partyId = Number(e.partyId || 0);
+      const partyName = String(e.partyName || "").trim();
+      const chNo = String(e.refNo || "").trim();
+      const descr = String(e.description || "").trim();
+      const isExpense = type === "Payment";
+
+      const nextQ = await client.query(
+        `SELECT COALESCE(MAX(p_r_a), 0) + 1 AS next_pra FROM fund_trans WHERE factory_id = $1 AND year_label = $2 AND is_expense = $3`,
+        [session.factory_id, session.year_label, isExpense]
+      );
+      const p_r_a = Number(nextQ.rows[0].next_pra);
+
+      const ftIdQ = await client.query(
+        `SELECT COALESCE(MAX(fund_trans_id), 0) + 1 AS next_id FROM fund_trans WHERE factory_id = $1 AND year_label = $2`,
+        [session.factory_id, session.year_label]
+      );
+      const fundTransId = Number(ftIdQ.rows[0].next_id);
+
+      let trackBills = [];
+      let amtBal = amount;
+
+      if (e.autoAllocate && (partyType === "Vendor" || partyType === "Sub-Contractor" || partyType === "Customer")) {
+        let openBillsQuery = "";
+        if (partyType === "Vendor") {
+          openBillsQuery = `SELECT purchid AS bill_id, invno AS bill_no, to_char(invdate, 'YYYY-MM-DD') AS bill_date, balance AS pending FROM purchase WHERE factory_id = $1 AND year_label = $2 AND vendor_code = $3 AND balance > 0 ORDER BY purchid ASC FOR UPDATE`;
+        } else if (partyType === "Sub-Contractor") {
+          openBillsQuery = `SELECT dcid AS bill_id, invno AS bill_no, to_char(invdate, 'YYYY-MM-DD') AS bill_date, balance AS pending FROM dcsubconincoming WHERE factory_id = $1 AND year_label = $2 AND suppid = $3 AND balance > 0 ORDER BY dcid ASC FOR UPDATE`;
+        } else if (partyType === "Customer") {
+          openBillsQuery = `SELECT dcinvid AS bill_id, dcno AS bill_no, to_char(dcdate, 'YYYY-MM-DD') AS bill_date, balance AS pending FROM dcinv WHERE factory_id = $1 AND year_label = $2 AND custid = $3 AND balance > 0 ORDER BY dcinvid ASC FOR UPDATE`;
+        }
+
+        if (openBillsQuery && partyId) {
+          const billsQ = await client.query(openBillsQuery, [session.factory_id, session.year_label, partyId]);
+          let remainingToAllocate = amount;
+          for (const b of billsQ.rows) {
+            if (remainingToAllocate <= 0) break;
+            const pend = Number(b.pending || 0);
+            if (pend <= 0) continue;
+            const alloc = Math.min(remainingToAllocate, pend);
+            remainingToAllocate -= alloc;
+            amtBal -= alloc;
+            trackBills.push({
+              bill_id: b.bill_id,
+              bill_no: b.bill_no,
+              bill_date: b.bill_date,
+              amount: alloc
+            });
+
+            if (partyType === "Vendor") {
+              await client.query(
+                `UPDATE purchase SET balance = balance - $1 WHERE factory_id = $2 AND year_label = $3 AND purchid = $4`,
+                [alloc, session.factory_id, session.year_label, b.bill_id]
+              );
+            } else if (partyType === "Sub-Contractor") {
+              await client.query(
+                `UPDATE dcsubconincoming SET balance = balance - $1 WHERE factory_id = $2 AND year_label = $3 AND dcid = $4`,
+                [alloc, session.factory_id, session.year_label, b.bill_id]
+              );
+            } else if (partyType === "Customer") {
+              await client.query(
+                `UPDATE dcinv SET balance = balance - $1 WHERE factory_id = $2 AND year_label = $3 AND dcinvid = $4`,
+                [alloc, session.factory_id, session.year_label, b.bill_id]
+              );
+            }
+          }
+        }
+      }
+
+      const p_r_a_type = trackBills.length > 0 ? "Bill" : "Advance";
+      const trackBillStr = trackBills.length > 0 ? JSON.stringify(trackBills) : null;
+
+      await client.query(
+        `INSERT INTO fund_trans
+           (factory_id, year_label, fund_trans_id, p_r_a, dates, datet, is_expense,
+            code, party_name, exp_inc_id, p_r_a_type, p_r_a_src_dst, amount, amt_bal,
+            adv_amount, adv_balance, bank_id, bank_name, ch_no, description, track_bill, status_c)
+         VALUES
+           ($1, $2, $3, $4, $5, $6, $7,
+            $8, $9, $10, $11, $12, $13, $14,
+            $15, $16, $17, $18, $19, $20, $21, true)`,
+        [
+          session.factory_id, session.year_label, fundTransId, p_r_a,
+          new Date(date), date, isExpense,
+          partyType, partyName, partyId, p_r_a_type, isBank ? "Bank" : "Cash",
+          amount, amtBal,
+          p_r_a_type === "Advance" ? amount : 0, amtBal,
+          bankId, bankName, chNo, descr, trackBillStr
+        ]
+      );
+
+      if (isBank && bankId) {
+        const transIdQ = await client.query(
+          `SELECT COALESCE(MAX(trans_id), 0) + 1 AS next_id FROM bank_trans WHERE factory_id = $1 AND year_label = $2`,
+          [session.factory_id, session.year_label]
+        );
+        const transId = Number(transIdQ.rows[0].next_id);
+        const drawAmt = isExpense ? amount : 0;
+        const deptAmt = isExpense ? 0 : amount;
+
+        await client.query(
+          `INSERT INTO bank_trans
+             (factory_id, year_label, trans_id, dates, datet, bank_id, draw_amt, dept_amt,
+              ch_no, descr, fund_trans_id, p_r_a, status_c)
+           VALUES
+             ($1, $2, $3, $4, $5, $6, $7, $8,
+              $9, $10, $11, $12, true)`,
+          [
+            session.factory_id, session.year_label, transId,
+            new Date(date), date, bankId, drawAmt, deptAmt,
+            chNo, descr || `${isExpense ? 'Payment to' : 'Receipt from'} ${partyName}`,
+            fundTransId, p_r_a
+          ]
+        );
+      }
+
+      savedVouchers.push({ voucherNo: p_r_a, type, partyName, amount });
+    }
+
+    await client.query("COMMIT");
+
+    await recordAuditLog(pool, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      userCode: session.user_code,
+      username: session.username,
+      action: "CASHFLOW_BATCH_ENTRY",
+      module: "ACCOUNTS_FINANCE",
+      recordId: String(savedVouchers.map(v => v.voucherNo).join(",")),
+      details: { count: savedVouchers.length, saved: savedVouchers },
+      severity: "INFO"
+    });
+
+    return sendJson(res, 200, {
+      ok: true,
+      message: `Successfully saved ${savedVouchers.length} voucher(s).`,
+      saved: savedVouchers
+    });
+  } catch (err) {
+    await client.query("ROLLBACK");
+    console.error("handleCashflowBatchSave error:", err);
+    return sendJson(res, 500, { error: err.message || "Failed to save batch entries." });
   } finally {
     client.release();
   }
@@ -22800,16 +25368,11 @@ async function handlePrintRoute(req, res, url) {
     const staffId = Number(url.searchParams.get("staffId"));
 
     const compRow = await pool.query(
-      `SELECT print_head, print_short_addr FROM misc WHERE factory_id = $1 LIMIT 1`,
+      `SELECT print_head, print_short_addr, factory_name FROM misc WHERE factory_id = $1 LIMIT 1`,
       [session.factory_id]
     );
-    if (!compRow.rowCount || !compRow.rows[0].print_head) {
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(`<script>alert("You have to enter your Company Details First in order to get the Print-Outs");window.close();</script>`);
-      return;
-    }
-    const compName = compRow.rows[0].print_head || "SMART ENTERPRISES";
-    const compAddr = compRow.rows[0].print_short_addr || "";
+    const compName = compRow.rows[0]?.print_head || compRow.rows[0]?.factory_name || "BHARANI BRASS INDUSTRIES";
+    const compAddr = compRow.rows[0]?.print_short_addr || "";
 
     const salQ = await pool.query(
       `SELECT s.*, st.staff_name, st.desig, st.pf_code, st.esi_code, m.monthname
@@ -22827,93 +25390,371 @@ async function handlePrintRoute(req, res, url) {
     const r = salQ.rows[0];
 
     const html = `<!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>Pay Slip - ${escapeHtml(r.staff_name)} - ${escapeHtml(r.monthname)} ${r.salyear}</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Payslip - ${escapeHtml(r.staff_name)} - ${escapeHtml(r.monthname)} ${r.salyear}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
   <style>
-    body { font-family: monospace, Courier, sans-serif; font-size: 13px; margin: 30px auto; width: 620px; color: #000; }
-    .header { text-align: center; margin-bottom: 12px; }
-    .header h2 { margin: 0 0 4px 0; font-size: 18px; text-transform: uppercase; font-family: Arial, sans-serif; }
-    .header p { margin: 2px 0; font-size: 12px; }
-    .sub-head { text-align: center; font-weight: bold; margin: 8px 0; font-size: 14px; }
-    .line { border-top: 1px solid #000; margin: 6px 0; }
-    .double-line { border-top: 2px solid #000; border-bottom: 1px solid #000; height: 3px; margin: 8px 0; }
-    .flex-row { display: flex; justify-content: space-between; margin: 3px 0; }
-    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin: 10px 0; }
-    .col-title { font-weight: bold; border-bottom: 1px dashed #000; padding-bottom: 4px; margin-bottom: 6px; }
-    @media print { button { display: none; } body { margin: 10px; width: 100%; } }
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      font-size: 12px;
+      color: #0f172a;
+      background: #f8fafc;
+      margin: 0;
+      padding: 24px;
+      line-height: 1.4;
+    }
+    .payslip-container {
+      max-width: 760px;
+      margin: 0 auto;
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 4px;
+      padding: 28px 32px;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.05);
+    }
+    .action-bar {
+      display: flex;
+      justify-content: flex-end;
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+    .btn {
+      padding: 6px 16px;
+      font-size: 12px;
+      font-weight: 600;
+      border-radius: 4px;
+      border: 1px solid #cbd5e1;
+      background: #ffffff;
+      cursor: pointer;
+      color: #0f172a;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-family: inherit;
+    }
+    .btn-primary {
+      background: #1c625a;
+      color: #ffffff;
+      border-color: #1c625a;
+    }
+    .btn-primary:hover {
+      background: #144943;
+    }
+    .header {
+      text-align: center;
+      border-bottom: 2px solid #0f172a;
+      padding-bottom: 14px;
+      margin-bottom: 16px;
+    }
+    .company-title {
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      color: #0f172a;
+      margin: 0 0 4px 0;
+    }
+    .company-addr {
+      font-size: 11px;
+      color: #475569;
+      margin: 0 0 8px 0;
+    }
+    .doc-badge {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.1em;
+      color: #1c625a;
+      background: #e6f4f1;
+      padding: 3px 12px;
+      border-radius: 3px;
+    }
+    .meta-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 12px 24px;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 4px;
+      padding: 12px 16px;
+      margin-bottom: 18px;
+    }
+    .meta-item {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11.5px;
+    }
+    .meta-label {
+      color: #64748b;
+      font-weight: 500;
+    }
+    .meta-value {
+      font-weight: 600;
+      color: #0f172a;
+    }
+    .ledger-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      border: 1px solid #cbd5e1;
+      border-radius: 4px;
+      margin-bottom: 18px;
+      overflow: hidden;
+    }
+    .ledger-col {
+      display: flex;
+      flex-direction: column;
+    }
+    .ledger-col:first-child {
+      border-right: 1px solid #cbd5e1;
+    }
+    .col-header {
+      background: #f1f5f9;
+      padding: 8px 12px;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: #334155;
+      border-bottom: 1px solid #cbd5e1;
+      display: flex;
+      justify-content: space-between;
+    }
+    .ledger-rows {
+      padding: 8px 12px;
+      flex: 1;
+      min-height: 160px;
+    }
+    .ledger-row {
+      display: flex;
+      justify-content: space-between;
+      padding: 4px 0;
+      font-size: 11.5px;
+      border-bottom: 1px dashed #f1f5f9;
+    }
+    .ledger-row:last-child {
+      border-bottom: none;
+    }
+    .amt {
+      font-family: 'DM Mono', monospace;
+      font-weight: 500;
+    }
+    .col-footer {
+      background: #f8fafc;
+      padding: 8px 12px;
+      font-size: 12px;
+      font-weight: 700;
+      color: #0f172a;
+      border-top: 1px solid #cbd5e1;
+      display: flex;
+      justify-content: space-between;
+    }
+    .summary-card {
+      background: #f8fafc;
+      border: 1px solid #cbd5e1;
+      border-radius: 4px;
+      padding: 14px 18px;
+      margin-bottom: 28px;
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 16px;
+      align-items: center;
+    }
+    .summary-item {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .summary-label {
+      font-size: 11px;
+      color: #64748b;
+      font-weight: 600;
+      text-transform: uppercase;
+    }
+    .summary-value {
+      font-size: 14px;
+      font-weight: 700;
+      font-family: 'DM Mono', monospace;
+      color: #0f172a;
+    }
+    .net-pay-highlight {
+      background: #e6f4f1;
+      border: 1px solid #1c625a;
+      border-radius: 4px;
+      padding: 8px 14px;
+    }
+    .net-pay-highlight .summary-label {
+      color: #1c625a;
+    }
+    .net-pay-highlight .summary-value {
+      color: #144943;
+      font-size: 18px;
+    }
+    .signatures {
+      display: flex;
+      justify-content: space-between;
+      margin-top: 50px;
+      padding: 0 16px;
+    }
+    .sign-box {
+      text-align: center;
+      width: 200px;
+      border-top: 1px solid #0f172a;
+      padding-top: 6px;
+      font-size: 11px;
+      font-weight: 600;
+      color: #475569;
+    }
+    @media print {
+      body {
+        background: #ffffff;
+        padding: 0;
+      }
+      .payslip-container {
+        border: none;
+        box-shadow: none;
+        padding: 0;
+        max-width: 100%;
+      }
+      .no-print {
+        display: none !important;
+      }
+    }
   </style>
 </head>
 <body>
-  <div style="text-align: right; margin-bottom: 15px;">
-    <button onclick="window.print()" style="padding: 6px 16px; cursor: pointer; font-family: Arial;">Print</button>
-  </div>
-  <div class="header">
-    <h2>${escapeHtml(compName)}</h2>
-    <p>${escapeHtml(compAddr)}</p>
-    <div class="sub-head">PAY SLIP FOR THE MONTH OF ${escapeHtml(r.monthname).toUpperCase()} ${r.salyear}</div>
-  </div>
-  <div class="line"></div>
-  <div class="flex-row">
-    <div><strong>NAME :</strong> ${escapeHtml(r.staff_name)}</div>
-    <div><strong>DEPT :</strong> ${escapeHtml(r.dept || "Staff")}</div>
-  </div>
-  <div class="flex-row">
-    <div><strong>PF NO :</strong> ${escapeHtml(r.pf_code || "-")}</div>
-    <div><strong>ESI NO :</strong> ${escapeHtml(r.esi_code || "-")}</div>
-  </div>
-  <div class="line"></div>
-  <div class="flex-row">
-    <div>Total Working Days: <strong>${r.workingdays}</strong></div>
-    <div>Total Worked Days: <strong>${r.dayspresent}</strong></div>
-    <div>Total Leave Days: <strong>${r.leavedays}</strong></div>
-  </div>
-  <div class="double-line"></div>
-
-  <div class="grid">
-    <div>
-      <div class="col-title">EARNINGS</div>
-      <div class="flex-row"><span>Basic</span><span>${Number(r.basic || 0).toFixed(2)}</span></div>
-      ${r.da > 0 ? `<div class="flex-row"><span>D.A.</span><span>${Number(r.da).toFixed(2)}</span></div>` : ''}
-      ${r.hra > 0 ? `<div class="flex-row"><span>H.R.A.</span><span>${Number(r.hra).toFixed(2)}</span></div>` : ''}
-      ${r.conveyance > 0 ? `<div class="flex-row"><span>Conveyance</span><span>${Number(r.conveyance).toFixed(2)}</span></div>` : ''}
-      ${r.medicalallow > 0 ? `<div class="flex-row"><span>Medical Allow.</span><span>${Number(r.medicalallow).toFixed(2)}</span></div>` : ''}
-      ${r.attbonus > 0 ? `<div class="flex-row"><span>Att. Bonus</span><span>${Number(r.attbonus).toFixed(2)}</span></div>` : ''}
-      ${r.ot > 0 ? `<div class="flex-row"><span>Overtime (${r.ot} hrs)</span><span>${Number(r.ot * (r.ottimes || 1)).toFixed(2)}</span></div>` : ''}
-      ${r.splallow > 0 ? `<div class="flex-row"><span>Special Allow.</span><span>${Number(r.splallow).toFixed(2)}</span></div>` : ''}
-      ${r.otherallow > 0 ? `<div class="flex-row"><span>Other Allow.</span><span>${Number(r.otherallow).toFixed(2)}</span></div>` : ''}
-      ${r.miscearning > 0 ? `<div class="flex-row"><span>Misc. Earning</span><span>${Number(r.miscearning).toFixed(2)}</span></div>` : ''}
+  <div class="payslip-container">
+    <div class="action-bar no-print">
+      <button type="button" class="btn btn-primary" onclick="window.print()">Print Payslip</button>
+      <button type="button" class="btn" onclick="window.close()">Close Window</button>
     </div>
 
-    <div>
-      <div class="col-title">DEDUCTIONS</div>
-      ${r.pf > 0 ? `<div class="flex-row"><span>P.F.</span><span>${Number(r.pf).toFixed(2)}</span></div>` : ''}
-      ${r.esi > 0 ? `<div class="flex-row"><span>E.S.I.</span><span>${Number(r.esi).toFixed(2)}</span></div>` : ''}
-      ${r.pt > 0 ? `<div class="flex-row"><span>Prof. Tax</span><span>${Number(r.pt).toFixed(2)}</span></div>` : ''}
-      ${r.saladvance > 0 ? `<div class="flex-row"><span>Salary Advance</span><span>${Number(r.saladvance).toFixed(2)}</span></div>` : ''}
-      ${r.loanamtded > 0 ? `<div class="flex-row"><span>Loan Deduction</span><span>${Number(r.loanamtded).toFixed(2)}</span></div>` : ''}
-      ${r.tds > 0 ? `<div class="flex-row"><span>T.D.S.</span><span>${Number(r.tds).toFixed(2)}</span></div>` : ''}
-      ${r.society > 0 ? `<div class="flex-row"><span>Society</span><span>${Number(r.society).toFixed(2)}</span></div>` : ''}
-      ${r.insurance > 0 ? `<div class="flex-row"><span>Insurance</span><span>${Number(r.insurance).toFixed(2)}</span></div>` : ''}
-      ${r.fines > 0 ? `<div class="flex-row"><span>Fines</span><span>${Number(r.fines).toFixed(2)}</span></div>` : ''}
-      ${r.damageloss > 0 ? `<div class="flex-row"><span>Damage / Loss</span><span>${Number(r.damageloss).toFixed(2)}</span></div>` : ''}
-      ${r.otherded > 0 ? `<div class="flex-row"><span>Other Ded.</span><span>${Number(r.otherded).toFixed(2)}</span></div>` : ''}
+    <div class="header">
+      <h1 class="company-title">${escapeHtml(compName)}</h1>
+      ${compAddr ? `<p class="company-addr">${escapeHtml(compAddr)}</p>` : ''}
+      <div class="doc-badge">Salary Slip &bull; ${escapeHtml(r.monthname || '')} ${r.salyear}</div>
     </div>
-  </div>
 
-  <div class="double-line"></div>
-  <div class="flex-row"><span><strong>Gross Salary :</strong></span><strong>${Number(r.gross || 0).toFixed(2)}</strong></div>
-  <div class="flex-row"><span><strong>Total Deductions :</strong></span><strong>${Number(r.totded || 0).toFixed(2)}</strong></div>
-  ${r.oldbal !== 0 ? `<div class="flex-row"><span><strong>Old Balance :</strong></span><strong>${Number(r.oldbal || 0).toFixed(2)}</strong></div>` : ''}
-  <div class="line"></div>
-  <div class="flex-row" style="font-size: 15px;"><span><strong>NET PAYABLE :</strong></span><strong>Rs. ${Number(r.netpay || 0).toFixed(2)}</strong></div>
-  <div class="flex-row"><span><strong>Amount Paid :</strong></span><strong>Rs. ${Number(r.paid || 0).toFixed(2)}</strong></div>
-  ${r.balance !== 0 ? `<div class="flex-row"><span><strong>Remaining Balance :</strong></span><strong>Rs. ${Number(r.balance || 0).toFixed(2)}</strong></div>` : ''}
-  <div class="line" style="margin-top: 35px;"></div>
-  <div class="flex-row" style="font-size: 11px;">
-    <span>Employee Signature</span>
-    <span>Authorised Signatory</span>
+    <div class="meta-grid">
+      <div class="meta-item">
+        <span class="meta-label">Employee Name:</span>
+        <span class="meta-value">${escapeHtml(r.staff_name)}</span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Working Days:</span>
+        <span class="meta-value amt">${r.workingdays}</span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Department:</span>
+        <span class="meta-value">${escapeHtml(r.dept || "Industrial Staff")}</span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Days Present:</span>
+        <span class="meta-value amt">${r.dayspresent}</span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Designation:</span>
+        <span class="meta-value">${escapeHtml(r.desig || "-")}</span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Leave Days:</span>
+        <span class="meta-value amt">${r.leavedays || 0}</span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">PF Account No:</span>
+        <span class="meta-value">${escapeHtml(r.pf_code || "-")}</span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Overtime Hours:</span>
+        <span class="meta-value amt">${r.ot || 0} hrs</span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">ESI IP No:</span>
+        <span class="meta-value">${escapeHtml(r.esi_code || "-")}</span>
+      </div>
+      <div class="meta-item">
+        <span class="meta-label">Payment Date:</span>
+        <span class="meta-value">${r.saldate ? String(r.saldate).slice(0, 10) : "-"}</span>
+      </div>
+    </div>
+
+    <div class="ledger-grid">
+      <div class="ledger-col">
+        <div class="col-header">
+          <span>Earnings &amp; Allowances</span>
+          <span>Amount (₹)</span>
+        </div>
+        <div class="ledger-rows">
+          <div class="ledger-row">
+            <span>Basic Pay Earned</span>
+            <span class="amt">${Number(r.basic || 0).toFixed(2)}</span>
+          </div>
+          ${Number(r.da) > 0 ? `<div class="ledger-row"><span>Dearness Allowance (D.A.)</span><span class="amt">${Number(r.da).toFixed(2)}</span></div>` : ''}
+          ${Number(r.hra) > 0 ? `<div class="ledger-row"><span>House Rent Allowance (H.R.A.)</span><span class="amt">${Number(r.hra).toFixed(2)}</span></div>` : ''}
+          ${Number(r.conveyance) > 0 ? `<div class="ledger-row"><span>Conveyance Allowance</span><span class="amt">${Number(r.conveyance).toFixed(2)}</span></div>` : ''}
+          ${Number(r.medicalallow) > 0 ? `<div class="ledger-row"><span>Medical Allowance</span><span class="amt">${Number(r.medicalallow).toFixed(2)}</span></div>` : ''}
+          ${Number(r.attbonus) > 0 ? `<div class="ledger-row"><span>Attendance Bonus</span><span class="amt">${Number(r.attbonus).toFixed(2)}</span></div>` : ''}
+          ${Number(r.ot) > 0 ? `<div class="ledger-row"><span>Overtime Pay (${r.ot} hrs)</span><span class="amt">${Number(r.ot * (r.ottimes || 1)).toFixed(2)}</span></div>` : ''}
+          ${Number(r.splallow) > 0 ? `<div class="ledger-row"><span>Special Allowance</span><span class="amt">${Number(r.splallow).toFixed(2)}</span></div>` : ''}
+          ${Number(r.otherallow) > 0 ? `<div class="ledger-row"><span>Other Allowances</span><span class="amt">${Number(r.otherallow).toFixed(2)}</span></div>` : ''}
+          ${Number(r.miscearning) > 0 ? `<div class="ledger-row"><span>Misc Earnings</span><span class="amt">${Number(r.miscearning).toFixed(2)}</span></div>` : ''}
+        </div>
+        <div class="col-footer">
+          <span>Gross Earnings</span>
+          <span class="amt">₹ ${Number(r.gross || 0).toFixed(2)}</span>
+        </div>
+      </div>
+
+      <div class="ledger-col">
+        <div class="col-header">
+          <span>Deductions</span>
+          <span>Amount (₹)</span>
+        </div>
+        <div class="ledger-rows">
+          ${Number(r.pf) > 0 ? `<div class="ledger-row"><span>Provident Fund (PF)</span><span class="amt">${Number(r.pf).toFixed(2)}</span></div>` : ''}
+          ${Number(r.esi) > 0 ? `<div class="ledger-row"><span>E.S.I. Contribution</span><span class="amt">${Number(r.esi).toFixed(2)}</span></div>` : ''}
+          ${Number(r.pt) > 0 ? `<div class="ledger-row"><span>Professional Tax (PT)</span><span class="amt">${Number(r.pt).toFixed(2)}</span></div>` : ''}
+          ${Number(r.saladvance) > 0 ? `<div class="ledger-row"><span>Salary Advance</span><span class="amt">${Number(r.saladvance).toFixed(2)}</span></div>` : ''}
+          ${Number(r.loanamtded) > 0 ? `<div class="ledger-row"><span>Staff Loan Recovery</span><span class="amt">${Number(r.loanamtded).toFixed(2)}</span></div>` : ''}
+          ${Number(r.tds) > 0 ? `<div class="ledger-row"><span>T.D.S. Deductions</span><span class="amt">${Number(r.tds).toFixed(2)}</span></div>` : ''}
+          ${Number(r.society) > 0 ? `<div class="ledger-row"><span>Society Contribution</span><span class="amt">${Number(r.society).toFixed(2)}</span></div>` : ''}
+          ${Number(r.insurance) > 0 ? `<div class="ledger-row"><span>Group Insurance</span><span class="amt">${Number(r.insurance).toFixed(2)}</span></div>` : ''}
+          ${Number(r.fines) > 0 ? `<div class="ledger-row"><span>Fines Deducted</span><span class="amt">${Number(r.fines).toFixed(2)}</span></div>` : ''}
+          ${Number(r.damageloss) > 0 ? `<div class="ledger-row"><span>Damage / Material Loss</span><span class="amt">${Number(r.damageloss).toFixed(2)}</span></div>` : ''}
+          ${Number(r.otherded) > 0 ? `<div class="ledger-row"><span>Other Deductions</span><span class="amt">${Number(r.otherded).toFixed(2)}</span></div>` : ''}
+        </div>
+        <div class="col-footer">
+          <span>Total Deductions</span>
+          <span class="amt">₹ ${Number(r.totded || 0).toFixed(2)}</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="summary-card">
+      <div class="summary-item">
+        <span class="summary-label">Gross Salary</span>
+        <span class="summary-value">₹ ${Number(r.gross || 0).toFixed(2)}</span>
+      </div>
+      <div class="summary-item">
+        <span class="summary-label">Total Deductions</span>
+        <span class="summary-value">₹ ${Number(r.totded || 0).toFixed(2)}</span>
+      </div>
+      <div class="summary-item net-pay-highlight">
+        <span class="summary-label">Net Salary Payable</span>
+        <span class="summary-value">₹ ${Number(r.netpay || 0).toFixed(2)}</span>
+      </div>
+    </div>
+
+    <div class="signatures">
+      <div class="sign-box">Employee Signature</div>
+      <div class="sign-box">Authorised Signatory</div>
+    </div>
   </div>
 </body>
 </html>`;
@@ -22921,7 +25762,6 @@ async function handlePrintRoute(req, res, url) {
     res.end(html);
     return;
   }
-
   if (type === "salary-register") {
     const year = Number(url.searchParams.get("year"));
     const month = Number(url.searchParams.get("month"));
@@ -26375,6 +29215,181 @@ async function handlePrintRoute(req, res, url) {
     return;
   }
 
+  if (type === "traveler" || type === "route-card") {
+    const rawId = url.searchParams.get("id");
+    const rawNo = url.searchParams.get("no");
+    let traveler = null;
+    if (rawId) {
+      traveler = await getTravelerById(pool, { factoryId: session.factory_id, yearLabel: session.year_label, travelerId: Number(rawId) });
+    } else if (rawNo) {
+      traveler = await getTravelerById(pool, { factoryId: session.factory_id, yearLabel: session.year_label, travelerNo: rawNo });
+    }
+    if (!traveler) {
+      res.writeHead(404, { "Content-Type": "text/html; charset=utf-8" });
+      res.end("<h3>Route Card / Traveler record not found.</h3>");
+      return;
+    }
+    const misc = await pool.query(
+      "SELECT print_head, print_short_addr, (SELECT gstin FROM factories WHERE id = $1) AS gstin FROM misc WHERE factory_id = $1 AND year_label = $2",
+      [session.factory_id, session.year_label]
+    );
+    const origin = req.headers.host ? `${req.headers["x-forwarded-proto"] || "https"}://${req.headers.host}` : "https://sandbox.tambahq.in";
+    const travelerDrawing = traveler.effective_drawing_file_id
+      ? await getDrawingById(pool, { factoryId: session.factory_id, drawingId: traveler.effective_drawing_file_id })
+      : null;
+    const printHtml = await renderTravelerPrintHtml({
+      traveler,
+      companyInfo: misc.rows[0] || {},
+      origin,
+      drawing: travelerDrawing
+    });
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(printHtml);
+    return;
+  }
+
+  if (type === "mtc" || type === "mill-test-cert" || type === "spectro") {
+    const rawHeat = (url.searchParams.get("heat_no") || url.searchParams.get("heat") || url.searchParams.get("no") || "").trim();
+    const rawId = Number(url.searchParams.get("id") || id || 0);
+    const analysis = await getSpectroByHeatNo(pool, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      heatNo: rawHeat || undefined,
+      analysisId: rawId || undefined
+    });
+    if (!analysis) {
+      res.writeHead(404, { "Content-Type": "text/html; charset=utf-8" });
+      res.end("<h3>Spectrometer Heat Analysis / MTC 3.1 record not found.</h3>");
+      return;
+    }
+    const misc = await pool.query(
+      "SELECT print_head, print_short_addr, (SELECT gstin FROM factories WHERE id = $1) AS gstin FROM misc WHERE factory_id = $1 AND year_label = $2",
+      [session.factory_id, session.year_label]
+    );
+    const origin = req.headers.host ? `${req.headers["x-forwarded-proto"] || "https"}://${req.headers.host}` : "https://sandbox.tambahq.in";
+    const printHtml = await renderMtcPrintHtml({
+      analysis,
+      companyInfo: misc.rows[0] || {},
+      origin
+    });
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(printHtml);
+    return;
+  }
+
+  if (type === "carton_label" || type === "box_label") {
+    const rawId = Number(url.searchParams.get("id") || id || 0);
+    const rawNo = (url.searchParams.get("no") || url.searchParams.get("packing_no") || "").trim();
+    const boxNo = Number(url.searchParams.get("box") || url.searchParams.get("carton") || 1);
+    const consignment = await getPackingConsignmentById(pool, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      packingId: rawId || undefined,
+      packingNo: rawNo || undefined
+    });
+    if (!consignment) {
+      res.writeHead(404, { "Content-Type": "text/html; charset=utf-8" });
+      res.end("<h3>Packing Consignment not found.</h3>");
+      return;
+    }
+    const carton = (consignment.cartons || []).find((c) => c.carton_no === boxNo) || consignment.cartons[0] || {
+      carton_no: 1,
+      carton_barcode: `CTN-${consignment.packing_no}-B01`,
+      gross_weight_kg: consignment.total_gross_weight_kg,
+      tare_weight_kg: consignment.total_tare_weight_kg,
+      net_weight_kg: consignment.total_net_weight_kg,
+      verified_qty: consignment.total_qty_pieces
+    };
+    const printHtml = await renderCartonLabelHtml(consignment, carton);
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(printHtml);
+    return;
+  }
+
+  if (type === "packing_list" || type === "packing_slip" || type === "pkg") {
+    const rawId = Number(url.searchParams.get("id") || id || 0);
+    const rawNo = (url.searchParams.get("no") || url.searchParams.get("packing_no") || "").trim();
+    const consignment = await getPackingConsignmentById(pool, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      packingId: rawId || undefined,
+      packingNo: rawNo || undefined
+    });
+    if (!consignment) {
+      res.writeHead(404, { "Content-Type": "text/html; charset=utf-8" });
+      res.end("<h3>Packing Consignment not found.</h3>");
+      return;
+    }
+    const printHtml = await renderMasterPackingListHtml(consignment, consignment.cartons || []);
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(printHtml);
+    return;
+  }
+
+  if (type === "gauge_label" || type === "gauge_sticker") {
+    const rawId = Number(url.searchParams.get("id") || id || 0);
+    const gauge = await getGaugeById(pool, {
+      factoryId: session.factory_id,
+      gaugeId: rawId
+    });
+    if (!gauge) {
+      res.writeHead(404, { "Content-Type": "text/html; charset=utf-8" });
+      res.end("<h3>Thread Gauge record not found.</h3>");
+      return;
+    }
+    const misc = await pool.query("SELECT print_head, print_short_addr FROM misc WHERE factory_id = $1 AND year_label = $2", [session.factory_id, session.year_label]);
+    const company = {
+      name: (misc.rows[0] && misc.rows[0].print_head) || "BHARANI BRASS INDUSTRIES",
+      address: (misc.rows[0] && misc.rows[0].print_short_addr) || ""
+    };
+    const printHtml = await generateGaugeStickerHtml(gauge, company);
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(printHtml);
+    return;
+  }
+
+  if (type === "gauge_schedule" || type === "gauge_register") {
+    const gauges = await getGaugeList(pool, {
+      factoryId: session.factory_id,
+      yearLabel: session.year_label,
+      limit: 500
+    });
+    const misc = await pool.query("SELECT print_head, print_short_addr FROM misc WHERE factory_id = $1 AND year_label = $2", [session.factory_id, session.year_label]);
+    const company = {
+      name: (misc.rows[0] && misc.rows[0].print_head) || "BHARANI BRASS INDUSTRIES",
+      address: (misc.rows[0] && misc.rows[0].print_short_addr) || ""
+    };
+    const printHtml = generateMasterGaugeScheduleHtml(gauges, company);
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(printHtml);
+    return;
+  }
+
+  if (type === "setup_sheet" || type === "recipe_sheet") {
+    const rawId = Number(url.searchParams.get("id") || id || 0);
+    const recipe = await getRecipeById(pool, {
+      factoryId: session.factory_id,
+      recipeId: rawId
+    });
+    if (!recipe) {
+      res.writeHead(404, { "Content-Type": "text/html; charset=utf-8" });
+      res.end("<h3>Machine Setup Recipe not found.</h3>");
+      return;
+    }
+    const misc = await pool.query("SELECT print_head, print_short_addr FROM misc WHERE factory_id = $1 AND year_label = $2", [session.factory_id, session.year_label]);
+    const company = {
+      comp_name: (misc.rows[0] && misc.rows[0].print_head) || "BHARANI BRASS INDUSTRIES",
+      address: (misc.rows[0] && misc.rows[0].print_short_addr) || ""
+    };
+    const recipeDrawing = recipe.drawing_file_id
+      ? await getDrawingById(pool, { factoryId: session.factory_id, drawingId: recipe.drawing_file_id })
+      : null;
+    const printHtml = await generateSetupSheetHtml(recipe, company, recipeDrawing);
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(printHtml);
+    return;
+  }
+
   if (type === "po" || type === "purch-po") {
     const rawId = Number(url.searchParams.get("id") || id || 0);
     const bundle = await poBundle(session, rawId);
@@ -27178,7 +30193,7 @@ async function handleIstSave(req, res) {
       );
       if (!current.rowCount) {
         await client.query("ROLLBACK");
-        return sendJson(res, 400, { error: "Are You Sure To Modify?" });
+        return sendJson(res, 400, { error: "Inter-store transfer record not found for modification." });
       }
       if (await scnStockTouched(client, session, Number(current.rows[0].store_add_id) || 0)) {
         await client.query("ROLLBACK");
@@ -27820,15 +30835,24 @@ async function handleAttendanceGet(req, res, url) {
   const startDate = `${year}-${String(monthId).padStart(2, "0")}-01`;
   const endDate = `${year}-${String(monthId).padStart(2, "0")}-${String(daysInMonth).padStart(2, "0")}`;
 
-  const staffRes = await pool.query(
+  let staffRes = await pool.query(
     `SELECT staff_id, staff_name, doj, dol
      FROM staff
      WHERE factory_id = $1
-       AND doj <= $2
+       AND (doj <= $2 OR doj IS NULL)
        AND (dol >= $3 OR dol IS NULL)
      ORDER BY staff_id`,
     [session.factory_id, endDate, startDate]
   );
+  if (staffRes.rowCount === 0) {
+    staffRes = await pool.query(
+      `SELECT staff_id, staff_name, doj, dol
+       FROM staff
+       WHERE factory_id = $1
+       ORDER BY staff_id`,
+      [session.factory_id]
+    );
+  }
 
   const holRes = await pool.query(
     `SELECT holidays FROM holidays
@@ -28125,11 +31149,8 @@ async function handleBreakdownGet(req, res, url) {
 
   const rowsQ = await pool.query(query, params);
 
-  // Also get machines for dropdown
-  let machQ = await pool.query("SELECT mach_id, mach_name FROM machine WHERE factory_id = $1 ORDER BY mach_name", [session.factory_id]);
-  if (machQ.rowCount === 0) {
-    machQ = await pool.query("SELECT mach_id, mach_name FROM machine ORDER BY mach_name");
-  }
+  // Also get machines for dropdown (scoped strictly to factory - BUG-SEC-01)
+  const machQ = await pool.query("SELECT mach_id, mach_name FROM machine WHERE factory_id = $1 ORDER BY mach_name", [session.factory_id]);
 
   return sendJson(res, 200, {
     records: rowsQ.rows,
@@ -28349,66 +31370,95 @@ async function handleCalibrateReportDelete(req, res) {
 }
 
 async function handleSalaryInit(req, res, url) {
-  const session = await openSession(req);
-  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+  try {
+    const session = await openSession(req);
+    if (!session) return sendJson(res, 401, { error: "Sign in first." });
 
-  const curDate = new Date();
-  const year = Number(url.searchParams.get("year")) || curDate.getFullYear();
-  const month = Number(url.searchParams.get("month")) || (curDate.getMonth() + 1);
+    const curDate = new Date();
+    const year = Number(url.searchParams.get("year")) || curDate.getFullYear();
+    const month = Number(url.searchParams.get("month")) || (curDate.getMonth() + 1);
 
-  const monthsQ = await pool.query("SELECT monthid, monthname FROM month1 ORDER BY monthid");
-  const daysInMonth = new Date(year, month, 0).getDate();
+    const monthsQ = await pool.query("SELECT monthid, monthname FROM month1 ORDER BY monthid");
+    const daysInMonth = new Date(year, month, 0).getDate();
 
-  // Working days = calendar days - holidays in holidays table
-  const holQ = await pool.query(
-    "SELECT holidays FROM holidays WHERE factory_id = $1 AND year = $2 AND monthid = $3 LIMIT 1",
-    [session.factory_id, year, month]
-  );
-  let holidayCount = 0;
-  if (holQ.rowCount > 0 && holQ.rows[0].holidays) {
-    const hStr = holQ.rows[0].holidays;
-    holidayCount = (hStr.match(/1/g) || []).length;
+    // Working days = calendar days - holidays in holidays table
+    let holidayCount = 0;
+    try {
+      const holQ = await pool.query(
+        "SELECT holidays FROM holidays WHERE factory_id = $1 AND year = $2 AND monthid = $3 LIMIT 1",
+        [session.factory_id, year, month]
+      );
+      if (holQ.rowCount > 0 && holQ.rows[0].holidays) {
+        const hStr = holQ.rows[0].holidays;
+        holidayCount = (hStr.match(/1/g) || []).length;
+      }
+    } catch (e) {
+      console.warn("Holidays query failed:", e.message);
+    }
+    const workingDays = Math.max(1, daysInMonth - holidayCount);
+
+    // Active staff list with resilient fallback
+    const startDate = `${year}-${String(month).padStart(2, "0")}-01`;
+    const endDate = `${year}-${String(month).padStart(2, "0")}-${String(daysInMonth).padStart(2, "0")}`;
+    let staffRows = [];
+    try {
+      let staffQ = await pool.query(
+        `SELECT staff_id, staff_name, dept, doj, dol, COALESCE(payoldbal, 0) AS payoldbal, esi_code, pf_code
+         FROM staff
+         WHERE factory_id = $1 AND (doj <= $2 OR doj IS NULL) AND (dol >= $3 OR dol IS NULL)
+         ORDER BY staff_name`,
+        [session.factory_id, endDate, startDate]
+      );
+      if (staffRows.length === 0) {
+        staffQ = await pool.query(
+          `SELECT staff_id, staff_name, dept, doj, dol, COALESCE(payoldbal, 0) AS payoldbal, esi_code, pf_code
+           FROM staff
+           WHERE factory_id = $1
+           ORDER BY staff_name`,
+          [session.factory_id]
+        );
+      }
+      staffRows = staffQ.rows;
+    } catch (e) {
+      console.warn("Staff query with payoldbal failed, falling back:", e.message);
+      const staffFallbackQ = await pool.query(
+        `SELECT staff_id, staff_name, dept, doj, dol, 0 AS payoldbal, esi_code, pf_code
+         FROM staff
+         WHERE factory_id = $1
+         ORDER BY staff_name`,
+        [session.factory_id]
+      );
+      staffRows = staffFallbackQ.rows;
+    }
+
+    // Misc settings (PF & ESI percentage)
+    let pfRate = 12;
+    let esiRate = 1.75;
+    try {
+      const miscQ = await pool.query(
+        "SELECT pf, esi FROM misc WHERE factory_id = $1 AND year_label = $2 LIMIT 1",
+        [session.factory_id, session.year_label]
+      );
+      const misc = miscQ.rows[0] || {};
+      pfRate = Number(misc.pf || 12);
+      esiRate = Number(misc.esi || 1.75);
+    } catch (e) {
+      console.warn("Misc settings query failed, using defaults:", e.message);
+    }
+
+    return sendJson(res, 200, {
+      months: monthsQ.rows,
+      year,
+      month,
+      daysInMonth,
+      workingDays,
+      staffList: staffRows,
+      settings: { pfRate, esiRate }
+    });
+  } catch (err) {
+    console.error("handleSalaryInit error:", err);
+    return sendJson(res, 500, { error: err.message });
   }
-  const workingDays = Math.max(1, daysInMonth - holidayCount);
-
-  // Active staff list
-  const startDate = `${year}-${String(month).padStart(2, "0")}-01`;
-  const endDate = `${year}-${String(month).padStart(2, "0")}-${String(daysInMonth).padStart(2, "0")}`;
-  let staffQ = await pool.query(
-    `SELECT staff_id, staff_name, dept, doj, dol, payoldbal, esi_code, pf_code
-     FROM staff
-     WHERE factory_id = $1 AND doj <= $2 AND (dol >= $3 OR dol IS NULL)
-     ORDER BY staff_name`,
-    [session.factory_id, endDate, startDate]
-  );
-  if (staffQ.rowCount === 0) {
-    staffQ = await pool.query(
-      `SELECT staff_id, staff_name, dept, doj, dol, payoldbal, esi_code, pf_code
-       FROM staff
-       WHERE factory_id = $1
-       ORDER BY staff_name`,
-      [session.factory_id]
-    );
-  }
-
-  // Misc settings (PF & ESI percentage)
-  const miscQ = await pool.query(
-    "SELECT pf, esi FROM misc WHERE factory_id = $1 AND year_label = $2 LIMIT 1",
-    [session.factory_id, session.year_label]
-  );
-  const misc = miscQ.rows[0] || {};
-  const pfRate = Number(misc.pf || 12);
-  const esiRate = Number(misc.esi || 1.75);
-
-  return sendJson(res, 200, {
-    months: monthsQ.rows,
-    year,
-    month,
-    daysInMonth,
-    workingDays,
-    staffList: staffQ.rows,
-    settings: { pfRate, esiRate }
-  });
 }
 
 async function handleSalaryGet(req, res, url) {
@@ -28438,12 +31488,22 @@ async function handleSalaryGet(req, res, url) {
   }
 
   // If not saved yet, build defaults from attendance, staff master, and loans
-  const staffQ = await pool.query(
-    `SELECT staff_id, staff_name, dept, doj, dol, payoldbal, esi_code, pf_code
-     FROM staff WHERE staff_id = $1 LIMIT 1`,
-    [staffId]
-  );
-  const emp = staffQ.rows[0] || {};
+  let emp = {};
+  try {
+    const staffQ = await pool.query(
+      `SELECT staff_id, staff_name, dept, doj, dol, COALESCE(payoldbal, 0) AS payoldbal, esi_code, pf_code
+       FROM staff WHERE staff_id = $1 LIMIT 1`,
+      [staffId]
+    );
+    emp = staffQ.rows[0] || {};
+  } catch (e) {
+    const fallbackQ = await pool.query(
+      `SELECT staff_id, staff_name, dept, doj, dol, 0 AS payoldbal, esi_code, pf_code
+       FROM staff WHERE staff_id = $1 LIMIT 1`,
+      [staffId]
+    );
+    emp = fallbackQ.rows[0] || {};
+  }
 
   // Check attendance record
   const attQ = await pool.query(
@@ -28551,6 +31611,297 @@ async function handleSalaryGet(req, res, url) {
       balance: 0
     }
   });
+}
+
+async function handleSalaryBatchProcess(req, res) {
+  const session = await openSession(req);
+  if (!session) return sendJson(res, 401, { error: "Sign in first." });
+
+  const body = await readBody(req);
+  const curDate = new Date();
+  const year = Number(body.year) || curDate.getFullYear();
+  const month = Number(body.month) || (curDate.getMonth() + 1);
+  const pad2 = n => String(n).padStart(2, "0");
+  const salDate = body.saldate || `${curDate.getFullYear()}-${pad2(curDate.getMonth() + 1)}-${pad2(curDate.getDate())}`;
+  let workingDays = Number(body.workingdays || 0);
+
+  const daysInMonth = new Date(year, month, 0).getDate();
+
+  if (workingDays <= 0) {
+    const holQ = await pool.query(
+      "SELECT holidays FROM holidays WHERE factory_id = $1 AND year = $2 AND monthid = $3 LIMIT 1",
+      [session.factory_id, year, month]
+    );
+    let holidayCount = 0;
+    if (holQ.rowCount > 0 && holQ.rows[0].holidays) {
+      holidayCount = (holQ.rows[0].holidays.match(/1/g) || []).length;
+    }
+    workingDays = Math.max(1, daysInMonth - holidayCount);
+  }
+
+  const startDate = `${year}-${pad2(month)}-01`;
+  const endDate = `${year}-${pad2(month)}-${pad2(daysInMonth)}`;
+  let staffRows = [];
+  try {
+    let staffQ = await pool.query(
+      `SELECT staff_id, staff_name, dept, doj, dol, COALESCE(payoldbal, 0) AS payoldbal, esi_code, pf_code
+       FROM staff
+       WHERE factory_id = $1 AND (doj <= $2 OR doj IS NULL) AND (dol >= $3 OR dol IS NULL)
+       ORDER BY staff_name`,
+      [session.factory_id, endDate, startDate]
+    );
+    if (staffQ.rowCount === 0) {
+      staffQ = await pool.query(
+        `SELECT staff_id, staff_name, dept, doj, dol, COALESCE(payoldbal, 0) AS payoldbal, esi_code, pf_code
+         FROM staff
+         WHERE factory_id = $1
+         ORDER BY staff_name`,
+        [session.factory_id]
+      );
+    }
+    staffRows = staffQ.rows;
+  } catch (e) {
+    const staffFallbackQ = await pool.query(
+      `SELECT staff_id, staff_name, dept, doj, dol, 0 AS payoldbal, esi_code, pf_code
+       FROM staff
+       WHERE factory_id = $1
+       ORDER BY staff_name`,
+      [session.factory_id]
+    );
+    staffRows = staffFallbackQ.rows;
+  }
+
+  if (staffQ.rowCount === 0) {
+    return sendJson(res, 400, { error: "No employees found in Staff Master." });
+  }
+
+  const miscQ = await pool.query(
+    "SELECT pf, esi FROM misc WHERE factory_id = $1 AND year_label = $2 LIMIT 1",
+    [session.factory_id, session.year_label]
+  );
+  const misc = miscQ.rows[0] || {};
+  const pfRate = Number(misc.pf || 12);
+  const esiRate = Number(misc.esi || 1.75);
+
+  const client = await pool.connect();
+  let processedCount = 0;
+
+  try {
+    await client.query("BEGIN");
+
+    for (const emp of staffRows) {
+      const staffId = emp.staff_id;
+
+      // Check attendance
+      const attQ = await client.query(
+        `SELECT ldetail, otdetail FROM attendance
+         WHERE factory_id = $1 AND year = $2 AND monthid = $3 AND staffid = $4 LIMIT 1`,
+        [session.factory_id, year, month, staffId]
+      );
+
+      let daysPresent = 0;
+      let leaveDays = 0;
+      let otHours = 0;
+
+      if (attQ.rowCount > 0) {
+        const ldetail = attQ.rows[0].ldetail || "";
+        const otdetail = attQ.rows[0].otdetail || "";
+        for (let i = 0; i < ldetail.length; i++) {
+          const ch = ldetail[i];
+          if (ch === "P" || ch === "H") daysPresent += 1;
+          else if (ch === "L") leaveDays += 1;
+          else if (ch === "M" || ch === "N") {
+            daysPresent += 0.5;
+            leaveDays += 0.5;
+          }
+        }
+        const otParts = otdetail.split(";").filter(Boolean);
+        otParts.forEach(val => {
+          otHours += Number(val || 0);
+        });
+      } else {
+        daysPresent = workingDays;
+        leaveDays = 0;
+        otHours = 0;
+      }
+
+      // Check latest previous salary record for wage parameters
+      const prevSalQ = await client.query(
+        `SELECT * FROM salary
+         WHERE factory_id = $1 AND staffid = $2
+         ORDER BY salyear DESC, salmonth DESC LIMIT 1`,
+        [session.factory_id, staffId]
+      );
+      const prev = prevSalQ.rows[0] || {};
+
+      const basic = Number(prev.basic || 15000);
+      const da = Number(prev.da || 0);
+      const da2pf = !!prev.da2pf;
+      const hrabasic = prev.hrabasic !== false;
+      const hra = Number(prev.hra || 0);
+      const conveyday = prev.conveyday !== false;
+      const conveyance = Number(prev.conveyance || 0);
+      const medicalallow = Number(prev.medicalallow || 0);
+      const attbonusapplicable = !!prev.attbonusapplicable;
+      const attbonus = Number(prev.attbonus || 0);
+      const otTimes = Number(prev.ottimes || 1);
+      const otbasic = prev.otbasic !== false;
+      const splallow = Number(prev.splallow || 0);
+      const otherallow = Number(prev.otherallow || 0);
+      const miscearning = 0;
+
+      const totalWorkedDays = daysPresent + leaveDays;
+      const basicEarned = workingDays > 0 ? Math.round((basic * (totalWorkedDays / workingDays)) * 100) / 100 : 0;
+      const daEarned = workingDays > 0 ? Math.round((da * (totalWorkedDays / workingDays)) * 100) / 100 : 0;
+      const hraEarned = hrabasic ? Math.round((basicEarned * (hra / 100)) * 100) / 100 : hra;
+      const conveyEarned = conveyday ? Math.round((conveyance * totalWorkedDays) * 100) / 100 : conveyance;
+      const attBonusEarned = (attbonusapplicable && daysPresent >= workingDays) ? attbonus : 0;
+      const otEarned = otbasic ? (workingDays > 0 ? Math.round(((basic / workingDays / 8) * otHours * otTimes) * 100) / 100 : 0) : Math.round((otHours * otTimes) * 100) / 100;
+
+      const gross = Math.round((basicEarned + daEarned + hraEarned + conveyEarned + medicalallow + attBonusEarned + splallow + otEarned + miscearning + otherallow) * 100) / 100;
+
+      const pfapplicable = prev.pfapplicable !== false && !!emp.pf_code;
+      const pfDeduction = pfapplicable ? Math.round(((basicEarned + (da2pf ? daEarned : 0)) * (pfRate / 100)) * 100) / 100 : 0;
+
+      const esiapplicable = prev.esiapplicable !== false && !!emp.esi_code;
+      const esiDeduction = esiapplicable ? Math.round((gross * (esiRate / 100)) * 100) / 100 : 0;
+
+      const ptapplicable = prev.ptapplicable !== false;
+      const ptDeduction = ptapplicable ? Number(prev.pt || 0) : 0;
+
+      // Loan deduction
+      const loanQ = await client.query(
+        `SELECT loanid, balance, repayamt FROM staffloan
+         WHERE factory_id = $1 AND staffid = $2 AND balance > 0
+         ORDER BY loanid LIMIT 1`,
+        [session.factory_id, staffId]
+      );
+      let loanAmtDed = 0;
+      let loanDedId = null;
+      if (loanQ.rowCount > 0) {
+        loanDedId = loanQ.rows[0].loanid;
+        loanAmtDed = Math.min(Number(loanQ.rows[0].balance), Number(loanQ.rows[0].repayamt));
+      }
+
+      const tds = Number(prev.tds || 0);
+      const society = Number(prev.society || 0);
+      const insurance = Number(prev.insurance || 0);
+      const saladvance = 0;
+      const fines = 0;
+      const damageloss = 0;
+      const otherded = 0;
+
+      const totDed = Math.round((pfDeduction + esiDeduction + ptDeduction + tds + society + insurance + saladvance + fines + damageloss + otherded + loanAmtDed) * 100) / 100;
+      const oldBal = Number(emp.payoldbal || 0);
+      const netPay = Math.round((gross - totDed + oldBal) * 100) / 100;
+      const paid = netPay;
+      const balance = 0;
+
+      const q = `
+        INSERT INTO salary (
+          factory_id, year_label, salyear, salmonth, saldate, staffid, dept,
+          workingdays, dayspresent, leavedays, ot, ottimes, otbasic,
+          basic, da, da2pf, hrabasic, hra, conveyday, conveyance,
+          medicalallow, attbonus, attbonusapplicable, splallow, miscearning, otherallow,
+          gross, pf, pfapplicable, esi, esiapplicable, pt, ptapplicable,
+          tds, society, insurance, saladvance, fines, damageloss, otherded,
+          loanamtded, loandedid, totded, netpay, oldbal, paid, balance
+        ) VALUES (
+          $1, $2, $3, $4, $5, $6, $7,
+          $8, $9, $10, $11, $12, $13,
+          $14, $15, $16, $17, $18, $19, $20,
+          $21, $22, $23, $24, $25, $26,
+          $27, $28, $29, $30, $31, $32, $33,
+          $34, $35, $36, $37, $38, $39, $40,
+          $41, $42, $43, $44, $45, $46, $47
+        )
+        ON CONFLICT (factory_id, year_label, salyear, salmonth, staffid)
+        DO UPDATE SET
+          saldate = EXCLUDED.saldate,
+          dept = EXCLUDED.dept,
+          workingdays = EXCLUDED.workingdays,
+          dayspresent = EXCLUDED.dayspresent,
+          leavedays = EXCLUDED.leavedays,
+          ot = EXCLUDED.ot,
+          ottimes = EXCLUDED.ottimes,
+          otbasic = EXCLUDED.otbasic,
+          basic = EXCLUDED.basic,
+          da = EXCLUDED.da,
+          da2pf = EXCLUDED.da2pf,
+          hrabasic = EXCLUDED.hrabasic,
+          hra = EXCLUDED.hra,
+          conveyday = EXCLUDED.conveyday,
+          conveyance = EXCLUDED.conveyance,
+          medicalallow = EXCLUDED.medicalallow,
+          attbonus = EXCLUDED.attbonus,
+          attbonusapplicable = EXCLUDED.attbonusapplicable,
+          splallow = EXCLUDED.splallow,
+          miscearning = EXCLUDED.miscearning,
+          otherallow = EXCLUDED.otherallow,
+          gross = EXCLUDED.gross,
+          pf = EXCLUDED.pf,
+          pfapplicable = EXCLUDED.pfapplicable,
+          esi = EXCLUDED.esi,
+          esiapplicable = EXCLUDED.esiapplicable,
+          pt = EXCLUDED.pt,
+          ptapplicable = EXCLUDED.ptapplicable,
+          tds = EXCLUDED.tds,
+          society = EXCLUDED.society,
+          insurance = EXCLUDED.insurance,
+          saladvance = EXCLUDED.saladvance,
+          fines = EXCLUDED.fines,
+          damageloss = EXCLUDED.damageloss,
+          otherded = EXCLUDED.otherded,
+          loanamtded = EXCLUDED.loanamtded,
+          loandedid = EXCLUDED.loandedid,
+          totded = EXCLUDED.totded,
+          netpay = EXCLUDED.netpay,
+          oldbal = EXCLUDED.oldbal,
+          paid = EXCLUDED.paid,
+          balance = EXCLUDED.balance
+      `;
+
+      await client.query(q, [
+        session.factory_id, session.year_label, year, month, salDate, staffId, emp.dept || "",
+        workingDays, daysPresent, leaveDays, otHours, otTimes, otbasic,
+        basic, da, da2pf, hrabasic, hra, conveyday, conveyance,
+        medicalallow, attbonus, attbonusapplicable, splallow, miscearning, otherallow,
+        gross, pfDeduction, pfapplicable, esiDeduction, esiapplicable, ptDeduction, ptapplicable,
+        tds, society, insurance, saladvance, fines, damageloss, otherded,
+        loanAmtDed, loanDedId, totDed, netPay, oldBal, paid, balance
+      ]);
+
+      if (loanAmtDed > 0 && loanDedId) {
+        await client.query(
+          `INSERT INTO staffloandedtrack (factory_id, year_label, loandedid, staffid, loanamtded, saldate)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [session.factory_id, session.year_label, loanDedId, staffId, loanAmtDed, salDate]
+        );
+        await client.query(
+          `UPDATE staffloan
+           SET balance = GREATEST(0, balance - $1), closed = (balance - $1 <= 0)
+           WHERE loanid = $2 AND factory_id = $3`,
+          [loanAmtDed, loanDedId, session.factory_id]
+        );
+      }
+
+      processedCount++;
+    }
+
+    await client.query("COMMIT");
+    return sendJson(res, 200, {
+      ok: true,
+      processedCount,
+      totalEmployees: staffRows.length,
+      message: `Successfully processed payroll for ${processedCount} employee(s).`
+    });
+  } catch (err) {
+    await client.query("ROLLBACK");
+    console.error("handleSalaryBatchProcess error:", err);
+    return sendJson(res, 500, { error: err.message });
+  } finally {
+    client.release();
+  }
 }
 
 async function handleSalaryCalc(req, res) {
@@ -28754,9 +32105,9 @@ async function handleSalarySave(req, res) {
 
     await client.query(q, params);
 
-    // Update staff payoldbal
+    // Update staff payoldbal (factory isolated - BUG-HR-01)
     const newBal = Number(body.balance || 0);
-    await client.query("UPDATE staff SET payoldbal = $1 WHERE staff_id = $2", [newBal, staffId]);
+    await client.query("UPDATE staff SET payoldbal = $1 WHERE staff_id = $2 AND factory_id = $3", [newBal, staffId, session.factory_id]);
 
     // Handle loan deduction tracking
     const loanAmtDed = Number(body.loanamtded || 0);
@@ -28823,10 +32174,10 @@ async function handleSalaryDelete(req, res) {
       [session.factory_id, year, month, staffId]
     );
 
-    // Restore staff payoldbal to previous oldbal
+    // Restore staff payoldbal to previous oldbal (factory isolated - BUG-HR-01)
     await client.query(
-      `UPDATE staff SET payoldbal = $1 WHERE staff_id = $2`,
-      [Number(r.oldbal || 0), staffId]
+      `UPDATE staff SET payoldbal = $1 WHERE staff_id = $2 AND factory_id = $3`,
+      [Number(r.oldbal || 0), staffId, session.factory_id]
     );
 
     // If loan was deducted, restore loan balance
@@ -29335,6 +32686,8 @@ async function handleSession(req, res) {
     username: row.username,
     roleKey: row.role_key,
     roleName: row.role_name,
+    role_key: row.role_key,
+    role_name: row.role_name,
     yearLabel: row.year_label,
     loggedInAt: row.logged_in_at,
     factoryName: row.factory_name,
@@ -29346,6 +32699,31 @@ async function handleSession(req, res) {
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, "http://127.0.0.1");
+    const seo = publicSeoResponse(url.pathname, ERP_MODE, req.headers.host, req.method);
+    for (const [key, value] of Object.entries(seo.headers)) res.setHeader(key, value);
+    if (seo.status) {
+      if (seo.location) res.setHeader("Location", seo.location + url.search);
+      res.writeHead(seo.status, {
+        "Content-Type": seo.type || "text/plain; charset=utf-8",
+        "Cache-Control": "no-store"
+      });
+      return res.end(req.method === "HEAD" ? undefined : seo.body);
+    }
+    if (url.pathname.startsWith("/api/platform/")) {
+      if (!handlePlatform) return sendJson(res, 404, { error: "The owner service is not available on customer deployments." });
+      return await handlePlatform(req, res, url);
+    }
+    if (url.pathname.startsWith("/api/deployment/")) {
+      if (!customerDeployment) return sendJson(res, 404, { error: "Customer invitation service is not enabled on this deployment." });
+      return await customerDeployment.handle(req, res, url, { readBody, sendJson });
+    }
+    if (customerDeployment && url.pathname.startsWith("/api/")) {
+      try { customerDeployment.assertAccess(); }
+      catch (error) {
+        if (error instanceof PlatformError) return sendJson(res, error.status, { error: error.message });
+        throw error;
+      }
+    }
     if (url.pathname === "/favicon.ico") {
       res.writeHead(204);
       return res.end();
@@ -29359,7 +32737,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/api/gst/generate-json") return await handleGstGenerateJson(req, res);
     if (req.method === "POST" && url.pathname === "/api/gst/reconcile-2b") return await handleGSTR2BReconcile(req, res);
     if (req.method === "GET" && url.pathname === "/api/gst/reconcile-2b/sample") return await handleGSTR2BSample(req, res);
-    if (req.method === "GET" && url.pathname === "/api/dashboard/summary") return await handleDashboardSummary(req, res);
+    if (req.method === "GET" && url.pathname === "/api/dashboard/summary") return await handleDashboardSummary(req, res, url);
     if (req.method === "GET" && url.pathname === "/api/inventory/valuation") return await handleInventoryValuation(req, res, url);
     if (req.method === "GET" && url.pathname === "/api/inventory/trace") return await handleInventoryTrace(req, res, url);
     if (req.method === "GET" && url.pathname === "/api/export/pdf") return await handleExportPdf(req, res, url);
@@ -29419,6 +32797,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === "POST" && url.pathname === "/api/login") {
       return await handleLogin(req, res);
+    }
+    if (url.pathname === "/api/onboarding") {
+      return await handleOnboarding(req, res);
     }
     if (req.method === "GET" && url.pathname === "/api/session") {
       return await handleSession(req, res);
@@ -29534,6 +32915,21 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/api/item/category") {
       return await handleItemCategory(req, res);
     }
+    if (req.method === "GET" && url.pathname === "/api/item/more-details") {
+      return await handleItemMoreDetailsGet(req, res, url);
+    }
+    if (req.method === "POST" && url.pathname === "/api/item/more-details") {
+      return await handleItemMoreDetailsSave(req, res);
+    }
+    if (req.method === "GET" && url.pathname === "/api/item/assignments") {
+      return await handleItemAssignmentsGet(req, res, url);
+    }
+    if (req.method === "POST" && url.pathname === "/api/item/assign") {
+      return await handleItemAssignSave(req, res);
+    }
+    if (req.method === "POST" && url.pathname === "/api/item/unassign") {
+      return await handleItemUnassignSave(req, res);
+    }
     if (req.method === "POST" && url.pathname === "/api/measure") {
       return await handleMeasureSave(req, res);
     }
@@ -29610,6 +33006,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/api/staff-loan/delete") return await handleStaffLoanDelete(req, res);
     if (req.method === "GET" && url.pathname === "/api/salary/init") return await handleSalaryInit(req, res, url);
     if (req.method === "GET" && url.pathname === "/api/salary") return await handleSalaryGet(req, res, url);
+    if (req.method === "POST" && url.pathname === "/api/salary/batch-process") return await handleSalaryBatchProcess(req, res);
     if (req.method === "POST" && url.pathname === "/api/salary/calc") return await handleSalaryCalc(req, res);
     if (req.method === "POST" && url.pathname === "/api/salary/save") return await handleSalarySave(req, res);
     if (req.method === "POST" && url.pathname === "/api/salary/delete") return await handleSalaryDelete(req, res);
@@ -29635,6 +33032,36 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && url.pathname === "/api/iwo-return") return await handleIwoReturnGet(req, res);
     if (req.method === "POST" && url.pathname === "/api/iwo-return/save") return await handleIwoReturnSave(req, res);
     if (req.method === "POST" && url.pathname === "/api/iwo-return/delete") return await handleIwoReturnDelete(req, res);
+    if (req.method === "GET" && url.pathname === "/api/traveler") return await handleTravelerList(req, res, url);
+    if (req.method === "GET" && url.pathname === "/api/traveler/get") return await handleTravelerGet(req, res, url);
+    if (req.method === "POST" && url.pathname === "/api/traveler/create") return await handleTravelerCreate(req, res);
+    if (req.method === "POST" && url.pathname === "/api/traveler/stage/update") return await handleTravelerStageUpdate(req, res);
+    if (req.method === "GET" && url.pathname === "/api/spectro/list") return await handleSpectroList(req, res, url);
+    if (req.method === "GET" && url.pathname === "/api/spectro/get") return await handleSpectroGet(req, res, url);
+    if (req.method === "GET" && url.pathname === "/api/spectro/presets") return await handleSpectroPresets(req, res);
+    if (req.method === "POST" && url.pathname === "/api/spectro/save") return await handleSpectroSave(req, res);
+    if (req.method === "GET" && url.pathname === "/api/packing/list") return await handlePackingList(req, res, url);
+    if (req.method === "GET" && url.pathname === "/api/packing/get") return await handlePackingGet(req, res, url);
+    if (req.method === "GET" && url.pathname === "/api/packing/item-apw") return await handlePackingItemApw(req, res, url);
+    if (req.method === "POST" && url.pathname === "/api/packing/save") return await handlePackingSave(req, res);
+    if (req.method === "POST" && url.pathname === "/api/packing/delete") return await handlePackingDelete(req, res);
+    if (req.method === "GET" && url.pathname === "/api/gauge/list") return await handleGaugeList(req, res, url);
+    if (req.method === "GET" && url.pathname === "/api/gauge/get") return await handleGaugeGet(req, res, url);
+    if (req.method === "GET" && url.pathname === "/api/gauge/presets") return await handleGaugePresets(req, res);
+    if (req.method === "POST" && url.pathname === "/api/gauge/save") return await handleGaugeSave(req, res);
+    if (req.method === "POST" && url.pathname === "/api/gauge/log-calib") return await handleGaugeLogCalib(req, res);
+    if (req.method === "POST" && url.pathname === "/api/gauge/issue") return await handleGaugeIssue(req, res);
+    if (req.method === "POST" && url.pathname === "/api/gauge/increment") return await handleGaugeIncrement(req, res);
+    if (req.method === "POST" && url.pathname === "/api/gauge/delete") return await handleGaugeDelete(req, res);
+    if (req.method === "GET" && url.pathname === "/api/recipe/list") return await handleRecipeList(req, res, url);
+    if (req.method === "GET" && url.pathname === "/api/recipe/get") return await handleRecipeGet(req, res, url);
+    if (req.method === "GET" && url.pathname === "/api/recipe/presets") return await handleRecipePresets(req, res);
+    if (req.method === "GET" && url.pathname === "/api/recipe/items") return await handleRecipeItems(req, res);
+    if (req.method === "POST" && url.pathname === "/api/recipe/save") return await handleRecipeSave(req, res);
+    if (req.method === "POST" && url.pathname === "/api/recipe/delete") return await handleRecipeDelete(req, res);
+    if (req.method === "POST" && url.pathname === "/api/drawings/upload") return await handleDrawingUpload(req, res);
+    if (req.method === "GET" && url.pathname === "/api/drawings/file") return await handleDrawingFile(req, res, url);
+    if (req.method === "POST" && url.pathname === "/api/drawings/detach") return await handleDrawingDetach(req, res);
     if (req.method === "GET" && url.pathname === "/api/scn") return await handleScnGet(req, res);
     if (req.method === "POST" && url.pathname === "/api/scn/save") return await handleScnSave(req, res);
     if (req.method === "POST" && url.pathname === "/api/scn/delete") return await handleScnDelete(req, res);
@@ -29662,6 +33089,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/api/enquiry/delete") return await handleEnqDelete(req, res);
     if (req.method === "GET" && url.pathname === "/api/po") return await handlePoGet(req, res, url);
     if (req.method === "GET" && url.pathname === "/api/po/vendor-items") return await handlePoVendorItems(req, res, url);
+    if (req.method === "GET" && url.pathname === "/api/po/enquiry") return await handlePoEnquiryDetails(req, res, url);
     if (req.method === "POST" && url.pathname === "/api/po/save") return await handlePoSave(req, res);
     if (req.method === "POST" && url.pathname === "/api/po/delete") return await handlePoDelete(req, res);
     if (req.method === "GET" && url.pathname === "/api/grn") return await handleGrnGet(req, res, url);
@@ -29754,6 +33182,12 @@ const server = http.createServer(async (req, res) => {
       if (req.method === "POST" && url.pathname === "/api/subcon-invoice/save") return await handleSubconInvoiceSave(req, res);
       if (req.method === "POST" && url.pathname === "/api/subcon-invoice/delete") return await handleSubconInvoiceDelete(req, res);
 
+      if (req.method === "GET" && url.pathname === "/api/cashflow/overview") return await handleCashflowOverview(req, res, url);
+      if (req.method === "GET" && url.pathname === "/api/cashflow/book") return await handleCashflowBook(req, res, url);
+      if (req.method === "GET" && url.pathname === "/api/cashflow/forecast") return await handleCashflowForecast(req, res, url);
+      if (req.method === "GET" && url.pathname === "/api/cashflow/parties") return await handleCashflowParties(req, res, url);
+      if (req.method === "POST" && url.pathname === "/api/cashflow/batch-save") return await handleCashflowBatchSave(req, res);
+
       if (req.method === "GET" && url.pathname === "/api/payments") return await handlePaymentsGet(req, res, url);
       if (req.method === "GET" && url.pathname === "/api/payments/payees") return await handlePaymentsPayees(req, res, url);
       if (req.method === "GET" && url.pathname === "/api/payments/bills") return await handlePaymentsBills(req, res, url);
@@ -29818,7 +33252,16 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/api/esti/save") return await handleEstiSave(req, res);
     if (req.method === "POST" && url.pathname === "/api/esti/delete") return await handleEstiDelete(req, res);
 
-    const requested = url.pathname === "/" ? "/index.html" : url.pathname;
+    const publicPage = resolvePublicPage(url.pathname, ERP_MODE);
+    if (publicPage.status) {
+      res.writeHead(publicPage.status, { "Cache-Control": "no-store" });
+      return res.end("Not found");
+    }
+    if (publicPage.location) {
+      res.writeHead(302, { Location: publicPage.location, "Cache-Control": "no-store" });
+      return res.end();
+    }
+    const requested = publicPage.file;
     const filePath = path.resolve(PUBLIC_DIR, "." + requested);
     if (!filePath.startsWith(PUBLIC_DIR)) {
       res.writeHead(403);
@@ -29832,6 +33275,9 @@ const server = http.createServer(async (req, res) => {
       ".html": "text/html; charset=utf-8",
       ".css": "text/css; charset=utf-8",
       ".js": "text/javascript; charset=utf-8",
+      ".jpg": "image/jpeg",
+      ".jpeg": "image/jpeg",
+      ".png": "image/png",
       ".bmp": "image/bmp"
     };
     res.writeHead(200, {
@@ -29846,10 +33292,13 @@ const server = http.createServer(async (req, res) => {
 });
 
 initDatabase()
-  .then(async () => {
+  .then(async (freshFactory) => {
+    await initOnboarding(pool, freshFactory);
+    if (customerDeployment) await customerDeployment.init(freshFactory);
+    else if (ERP_MODE === "platform") await initPlatform(pool);
     await initMetalRatesTable().catch(err => console.error("Metal rates init warning:", err.message));
-    server.listen(PORT, "127.0.0.1", () => {
-      console.log("SMART shell listening on http://127.0.0.1:" + PORT);
+    server.listen(PORT, "0.0.0.0", () => {
+      console.log("SMART shell listening on http://0.0.0.0:" + PORT);
     });
   })
   .catch((err) => {

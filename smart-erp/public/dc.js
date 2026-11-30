@@ -58,7 +58,9 @@
     btnNext: document.getElementById("dc-btn-next"),
     btnLast: document.getElementById("dc-btn-last"),
     btnPrint: document.getElementById("dc-btn-print"),
-    btnEway: document.getElementById("dc-btn-eway")
+    btnEway: document.getElementById("dc-btn-eway"),
+    btnMtc: document.getElementById("dc-btn-mtc"),
+    btnPacking: document.getElementById("dc-btn-packing")
   };
 
   function fmt2(n) {
@@ -431,6 +433,8 @@
       lines = [];
       setMode("view");
       updateCorresButton(0, 0);
+      const badge = document.querySelector("#dc-status-badge");
+      if (badge) badge.style.display = "none";
       return;
     }
 
@@ -468,6 +472,19 @@
 
     setMode("view");
     updateCorresCount(note.dcNo);
+
+    const badge = document.querySelector("#dc-status-badge");
+    if (badge) {
+      badge.style.display = "inline-flex";
+      const isInvoiced = note.statusc === true || (note.invNo && note.invNo !== "0" && note.invNo !== "");
+      if (isInvoiced) {
+        badge.className = "order-status-pill status-closed";
+        badge.innerHTML = '<span class="status-dot"></span><span class="status-label">Invoiced' + (note.invNo ? ' (' + note.invNo + ')' : '') + '</span>';
+      } else {
+        badge.className = "order-status-pill status-open";
+        badge.innerHTML = '<span class="status-dot"></span><span class="status-label">Pending Invoicing</span>';
+      }
+    }
   }
 
   async function updateCorresCount(dcNo) {
@@ -979,6 +996,46 @@
           transporter: currentNote.transport
         });
       }
+    });
+  }
+
+  if (dom.btnMtc) {
+    dom.btnMtc.addEventListener("click", () => {
+      if (!currentNote || !currentNote.dcNo) {
+        alert("Please select or save a Delivery Challan first.");
+        return;
+      }
+      let heat = "";
+      if (currentLines && currentLines.length > 0) {
+        heat = currentLines[0].heat_no || currentLines[0].heat || "";
+      }
+      if (!heat) {
+        heat = prompt("Enter Heat Number for MTC 3.1 Certificate:", "HT-BRASS-701");
+      }
+      if (heat && heat.trim()) {
+        window.open(`/api/print?type=mtc&heat_no=${encodeURIComponent(heat.trim())}`, "_blank");
+      }
+    });
+  }
+
+  if (dom.btnPacking) {
+    dom.btnPacking.addEventListener("click", () => {
+      if (!currentNote || !currentNote.dcNo) {
+        alert("Please select or save a Delivery Challan first.");
+        return;
+      }
+      const firstLine = currentLines && currentLines.length > 0 ? currentLines[0] : {};
+      const prefill = {
+        refDocType: "DC",
+        refDocNo: currentNote.dcNo,
+        customerName: currentNote.partyName || "",
+        partCode: firstLine.item_code || firstLine.code || "B1-VALVE-BODY",
+        partName: firstLine.item_name || firstLine.name || "",
+        heatNo: firstLine.heat_no || "HT-BRASS-704",
+        batchNo: firstLine.batch_no || "BT-2026-421",
+        targetQty: Number(firstLine.qty || 1000)
+      };
+      if (window.openPackingHub) window.openPackingHub(prefill);
     });
   }
 
